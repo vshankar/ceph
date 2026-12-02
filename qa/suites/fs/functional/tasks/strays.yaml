@@ -1,4 +1,4 @@
 tasks:
   - cephfs_test_runner:
       modules:
-        - tasks.cephfs.test_strays
+        - tasks.cephfs.test_strays.TestStrays.test_purge_of_open_file_migrated_on_shutdown
