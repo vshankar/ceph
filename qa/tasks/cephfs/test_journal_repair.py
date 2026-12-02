@@ -219,16 +219,9 @@ class TestJournalRepair(CephFSTestCase):
         to 60K ops. Please run this with caution.
         """
 
-        # Register cleanup of the config_set so that a partial run can still
-        # reset the state
-        self.addCleanup(self.config_rm, 'mds', 'debug_mds')
-        self.addCleanup(self.config_rm, 'mds', 'debug_ms')
-        self.addCleanup(self.config_rm, 'mds', 'mds_cache_memory_limit')
-        self.addCleanup(self.config_rm, 'mds', 'mds_log_max_segments')
-        self.addCleanup(self.config_rm, 'mds', 'mds_log_warn_factor')
-        self.addCleanup(self.config_rm, 'mds', 'mds_log_trim_upkeep_interval')
-        self.addCleanup(self.config_rm, 'mds', 'mds_verify_scatter')
-        self.addCleanup(self.config_rm, 'mds', 'mds_debug_scatterstat')
+        # No cleanup is needed for the config_set calls below: tearDown()
+        # rolls the config database back with `config reset`, even when the
+        # test fails partway.
 
         # debugging can be too slow given how long the file names are being
         # used in the test case therefore turn off the mds
