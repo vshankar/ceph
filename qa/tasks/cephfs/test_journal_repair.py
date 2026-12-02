@@ -215,8 +215,8 @@ class TestJournalRepair(CephFSTestCase):
         flush dentries into RADOS without getting consuming too much RSS
         or getting OOM killed.
 
-        NOTE: this test runs through 10M iterations each with 6 ops, totalling
-        to 60K ops. Please run this with caution.
+        NOTE: 20 workers each run 10K iterations of 6 metadata ops, about
+        1.2M ops in all. Please run this with caution.
         """
 
         # No cleanup is needed for the config_set calls below: tearDown()
@@ -224,9 +224,19 @@ class TestJournalRepair(CephFSTestCase):
         # test fails partway.
 
         # debugging can be too slow given how long the file names are being
-        # used in the test case therefore turn off the mds
+        # used in the test case therefore turn off the mds and client
+        # debug logs
         self.config_set('mds', 'debug_mds', '0')
         self.config_set('mds', 'debug_ms', '0')
+        self.config_set('client', 'debug_client', '0')
+        self.config_set('client', 'debug_ms', '0')
+
+        # mds_debug_scatterstat walks every dentry of each parent dirfrag
+        # on every metadata op (CDir::check_rstats()), which is quadratic
+        # in directory size here. Dir stats may also be inconsistent after
+        # the journal reset below, so leave both checks off throughout.
+        self.config_set('mds', 'mds_verify_scatter', 'false')
+        self.config_set('mds', 'mds_debug_scatterstat', 'false')
 
         # We do not want any unintended failover
         self.fs.set_joinable(False)
@@ -234,7 +244,7 @@ class TestJournalRepair(CephFSTestCase):
         # Set the MDS cache limit to 32GiB
         self.config_set('mds', 'mds_cache_memory_limit', '34359738368')
 
-        # 100K segments limit is more than enough for 60M metadata ops
+        # 100K segments limit is more than enough for 1.2M metadata ops
         # with mds_log_events_per_segment being 1024 (default)
         self.config_set('mds', 'mds_log_max_segments', '100000')
 
@@ -289,10 +299,6 @@ wait
 
         # test dentries by truncating the journal
         self.fs.journal_tool(['journal', 'reset', '--yes-i-really-really-mean-it'], 0)
-        
-        # Dir stats maybe inconsistent post journal reset
-        self.config_set('mds', 'mds_verify_scatter', 'false')
-        self.config_set('mds', 'mds_debug_scatterstat', 'false')
 
         self.fs.set_joinable(True)
         status = self.fs.wait_for_daemons()
