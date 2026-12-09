@@ -571,6 +571,138 @@ class TestSnapshots(CephFSTestCase):
         """
         self._test_cap_flush_before_snap_update(snap_rank=2, nsnaps=8)
 
+    def _rank_has_inode(self, rank, ino, status=None):
+        try:
+            inode = self.fs.rank_asok(['dump', 'inode', str(ino)], rank=rank,
+                                      status=status)
+        except CommandFailedError:
+            return False
+        return bool(inode)
+
+    def test_multimds_mksnap_split_moves_child_realm(self):
+        """
+        check that a file in a child realm is snapshotted when the rank taking
+        the first snap on a dir does not have the child realm open
+
+        This is qa/workunits/fs/snaps/snaptest-realm-split.sh with a fixed
+        layout. Dir a (with file1 open) moves from snapped dir 1 into dir 2,
+        which gives a its own realm under the root realm. Then the inode of
+        dir 2 is exported to rank 1, while dir 2's dirfrag (a, file1 and
+        their caps) stays on rank 0, and dir 2 gets its first snap.
+
+        Rank 1 takes the snap. It does not have a's realm open, so its split
+        and the mksnap reply only create dir 2's realm on the client. Rank 0
+        sends the split that moves a's realm under dir 2's realm. Messages
+        from other ranks are delayed on rank 0, so that split always comes
+        after the reply. It carries dir 2's realm at the seq the client
+        already has. The client must still rebuild a's snap context and
+        queue a cap snap for file1, since a's parent changed. If it does not,
+        the next write to file1 is made with the old snap context and shows
+        up in the snap.
+
+        The client waits for rank 0's split before that write. A split that
+        arrives after the write (the MDS replies to mksnap before the other
+        ranks have notified their clients) is not what this checks.
+        """
+        delay_max = 2
+
+        # The delay queue is set up when a connection is established, so
+        # ms_inject_delay_type has to be in place before rank 1 is up.
+        for mds_id in self.mds_cluster.mds_ids:
+            self.fs.mds_asok(['config', 'set', 'ms_inject_delay_type', 'mds'],
+                             mds_id=mds_id)
+            self.fs.mds_asok(['config', 'set', 'ms_inject_delay_max',
+                              str(delay_max)], mds_id=mds_id)
+
+        self.fs.set_allow_new_snaps(True)
+        self.fs.set_max_mds(2)
+        status = self.fs.wait_for_daemons()
+
+        # Everything stays on rank 0 until a is in dir 2, so rank 1 never has
+        # a in its cache. Pinning dir 2 makes its dirfrag a subtree that stays
+        # on rank 0 when d0 is exported.
+        self.mount_a.run_shell(["mkdir", "-p", "d0/1/a", "d0/2"])
+        self.mount_a.setfattr("d0", "ceph.dir.pin", "0")
+        self.mount_a.setfattr("d0/2", "ceph.dir.pin", "0")
+        self._wait_subtrees([("/d0", 0), ("/d0/2", 0)], rank=0,
+                            status=status, path="/d0", timeout=60)
+
+        # One process keeps file1 open from the first write to the last, as
+        # the workunit does. After the mv it waits until d0 is exported.
+        tmpdir = self.mount_a.client_remote.sh("mktemp -d").strip()
+        ready = f"{tmpdir}/ready"
+        go = f"{tmpdir}/go"
+        proc = self.mount_a._run_python(dedent(f"""
+            import json, os, time
+            os.chdir("{self.mount_a.mountpoint}/d0")
+            fd = os.open("1/a/file1", os.O_RDWR | os.O_CREAT, 0o644)
+            os.write(fd, b"a")
+            os.mkdir("1/.snap/s1")
+            os.write(fd, b"b")
+            os.rename("1/a", "2/a")
+            inos = {{"a": os.stat("2/a").st_ino, "file1": os.fstat(fd).st_ino}}
+            with open("{ready}.tmp", "w") as f:
+                json.dump(inos, f)
+            os.rename("{ready}.tmp", "{ready}")
+            while not os.path.exists("{go}"):
+                time.sleep(1)
+            os.mkdir("2/.snap/s2")
+            # let the delayed split from rank 0 reach the client first
+            time.sleep({delay_max + 5})
+            os.write(fd, b"c")
+            os.fsync(fd)
+            os.close(fd)
+            """), timeout=600)
+        self.mount_a.background_procs.append(proc)
+
+        try:
+            self.wait_until_true(
+                lambda: self.mount_a.client_remote.run(
+                    args=["test", "-e", ready], check_status=False).exitstatus == 0,
+                timeout=120)
+            inos = json.loads(self.mount_a.client_remote.read_file(ready))
+            log.info(f"inos: {inos}")
+
+            # Export d0 to rank 1. Its bound, dir 2's dirfrag, stays on rank 0.
+            self.mount_a.setfattr("d0", "ceph.dir.pin", "1")
+            self._wait_subtrees([("/d0", 1), ("/d0/2", 0)], rank="all",
+                                status=status, path="/d0", timeout=60)
+            self.assertTrue(self._rank_has_inode(0, inos["a"], status=status),
+                            "rank 0 does not have dir a in its cache")
+            self.assertFalse(self._rank_has_inode(1, inos["a"], status=status),
+                             "rank 1 has dir a in its cache, so the split "
+                             "from rank 1 would move a's realm itself")
+
+            self.fs.rank_asok(['config', 'set', 'ms_inject_delay_probability', '1'],
+                              rank=0, status=status)
+            self.mount_a.client_remote.write_file(go, "go")
+            proc.wait()
+            self.mount_a.background_procs.remove(proc)
+        finally:
+            self.fs.rank_asok(['config', 'set', 'ms_inject_delay_probability', '0'],
+                              rank=0, status=status)
+
+        out = self.mount_a.run_python(dedent(f"""
+            import json, os
+            os.chdir("{self.mount_a.mountpoint}/d0")
+            data = {{}}
+            for p in ["1/.snap/s1/a/file1", "2/.snap/s2/a/file1", "2/a/file1"]:
+                with open(p, "rb") as f:
+                    data[p] = f.read().decode("latin-1")
+            print(json.dumps(data))
+            """))
+        data = json.loads(out)
+        log.info(f"file1 contents: {data}")
+        self.assertEqual(data["2/a/file1"], "abc")
+        self.assertEqual(data["1/.snap/s1/a/file1"], "a")
+        self.assertEqual(data["2/.snap/s2/a/file1"], "ab",
+                         "s2 has the write made after it: the client did not "
+                         "rebuild a's snap context when a's realm moved")
+
+        self.mount_a.run_shell(["rmdir", "d0/1/.snap/s1", "d0/2/.snap/s2"])
+        self.mount_a.run_shell(["rm", "-rf", "d0"])
+        self.mount_a.client_remote.run(args=["rm", "-rf", tmpdir])
+
     def test_multimds_past_parents(self):
         """
         check if past parents are properly recorded during across authority rename
