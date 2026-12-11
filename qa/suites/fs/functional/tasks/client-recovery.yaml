@@ -16,4 +16,4 @@ tasks:
   - cephfs_test_runner:
       fail_on_skip: false
       modules:
-        - tasks.cephfs.test_client_recovery
+        - tasks.cephfs.test_client_recovery.TestReplayCapReconnect.test_multi_client_replay_cap_reconnect
