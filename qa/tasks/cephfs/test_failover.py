@@ -786,25 +786,38 @@ class TestRejoinLockState(CephFSTestCase):
             self.assertEqual(self._filelock_state(ino, rank), "sync")
         self.fs.kill_op(reqid, rank=0)
 
-    def test_file_recovery_after_rejoin_ack(self):
+    def _test_file_recovery(self, replicated):
         """
-        Same as above, but with a file that needs its size recovered.
+        Same failover sequence as test_peer_failure_after_rejoin_ack, but with
+        a file that needs its size recovered.
 
-        f is on rank 0 and rank 2 has a replica of it through a hard link in
-        d/sub. The client writing to f dies along with rank 0, so the new rank
-        0 finds a client range without a cap and puts the filelock of f in
-        PRE_SCAN. That happens before it acks rank 2, so the lock has to stay
-        like that when rank 1 fails and rank 0 gathers rejoins again.
-        MDCache::identify_files_to_recover() then comes across f a second
-        time. It should neither assert on the lock state nor pin f again.
+        f is on rank 0 and the client writing to it dies along with the rank.
+        The new rank 0 finds a client range without a cap, so it auth pins f
+        and puts its filelock in PRE_SCAN. All that happens before rank 1
+        fails. MDCache::identify_files_to_recover() comes across f a second
+        time when rank 0 gathers rejoins again, and f should still be pinned
+        just once after that.
+
+        If replicated is set, rank 2 gets a replica of f through a hard link
+        in d/sub.
         """
         content = "content"
+        path = "f"
+
+        def check_replicas(inode):
+            replicas = inode["auth_state"]["replicas"]
+            if replicated:
+                self.assertIn("2", replicas)
+            else:
+                self.assertEqual(replicas, {})
 
         self._setup_dirs()
-        # Link f before mount_b gets to it. f has to be ours for that when
-        # fs.protected_hardlinks is set.
         self.mount_a.run_shell(["touch", "f"])
-        self.mount_a.run_shell(["ln", "f", "d/sub/link"])
+        if replicated:
+            # Link f before mount_b gets to it. f has to be ours for that when
+            # fs.protected_hardlinks is set.
+            path = "d/sub/link"
+            self.mount_a.run_shell(["ln", "f", path])
         ino = self.mount_a.path_to_ino("f")
 
         writer_id = self.mount_b.get_global_id()
@@ -819,7 +832,7 @@ class TestRejoinLockState(CephFSTestCase):
 
             inode = self.fs.rank_tell(["dump", "inode", str(ino)], rank=0)
             self.assertTrue(inode["is_auth"])
-            self.assertIn("2", inode["auth_state"]["replicas"])
+            check_replicas(inode)
             self.assertIn(writer_id,
                           [r["client"] for r in inode["client_ranges"]])
 
@@ -846,7 +859,7 @@ class TestRejoinLockState(CephFSTestCase):
             # there's nothing to test otherwise.
             inode = dump_f()
             self.assertEqual(inode["filelock"].get("state"), "*->scan")
-            self.assertIn("2", inode["auth_state"]["replicas"])
+            check_replicas(inode)
             self.assertEqual(recovered(), 0)
 
             gids = {r: self.fs.get_rank(rank=r)["gid"] for r in (0, 2)}
@@ -859,12 +872,29 @@ class TestRejoinLockState(CephFSTestCase):
             self.wait_until_true(lambda: recovered() > 0, timeout=60)
             self.wait_until_true(lambda: dump_f()["auth_pins"] == 0,
                                  timeout=60)
-            self.assertEqual(self.mount_a.read_file("d/sub/link"), content)
+            self.assertEqual(self.mount_a.read_file(path), content)
         finally:
             # The writer can't be killed as long as its mount is cut off
             self.mount_b.resume_netns()
             self.mount_b.kill_background(writer)
             self.mount_b.kill_cleanup()
+
+    def test_file_recovery_after_rejoin_ack(self):
+        """
+        Recover a file that's replicated on a rank which was acked before the
+        second round. Its lock states are left alone in that round, so
+        identify_files_to_recover() shouldn't assert on finding the filelock
+        in PRE_SCAN.
+        """
+        self._test_file_recovery(replicated=True)
+
+    def test_file_recovery_without_replica(self):
+        """
+        Recover a file that no other rank knows of. Its lock states are chosen
+        again in the second round. That used to move the filelock out of
+        PRE_SCAN, and f was then pinned again and never fully unpinned.
+        """
+        self._test_file_recovery(replicated=False)
 
 
 class TestStandbyReplay(CephFSTestCase):
