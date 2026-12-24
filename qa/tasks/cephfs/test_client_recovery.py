@@ -216,6 +216,84 @@ class TestClientRecovery(CephFSTestCase):
         self.mount_a.mount_wait()
         self.mount_a.create_destroy()
 
+    def test_reconnected_client_blocklisted(self):
+        """
+        Check that the MDS copes with a client that gets blocklisted after it
+        has reconnected, but before the MDS is through rejoin.
+
+        Clients tell the MDS about their snap realms when they reconnect. The
+        MDS looks at those again in rejoin, and by then the client's session
+        can be gone.
+        """
+        RECONNECT_TIMEOUT = 180
+
+        # The quota gives "child" a snap realm of its own. With a snapshot on
+        # "parent", which "child" inherits, the MDS always wants to update
+        # clients about the "child" realm in rejoin.
+        self.mount_a.run_shell(["mkdir", "-p", "parent/child"])
+        self.mount_a.setfattr("parent/child", "ceph.quota.max_files", "100")
+        self.mount_a.run_shell(["mkdir", "parent/.snap/snap1"])
+
+        # Clients drop unused inodes from their cache before they reconnect, so
+        # keep something open to make them report the "child" realm.
+        self.mount_a.open_dir_background("parent/child/dir_a")
+        self.mount_b.open_dir_background("parent/child/dir_b")
+        ino = self.mount_a.path_to_ino("parent/child/dir_a")
+
+        mount_a_client_id = self.mount_a.get_global_id()
+        mount_b_client_id = self.mount_b.get_global_id()
+
+        # The MDS stays in reconnect until all clients are back or the timeout
+        # is hit, so cutting off mount_b leaves enough time to blocklist
+        # mount_a. mount_b may need a while to notice that its network is back,
+        # so be generous with the timeout.
+        self.config_set('mds', 'mds_reconnect_timeout', RECONNECT_TIMEOUT)
+        self.mount_b.suspend_netns()
+        try:
+            self.fs.fail()
+            self.fs.set_joinable()
+            self.fs.wait_for_state('up:reconnect', reject='up:active', timeout=MDS_RESTART_GRACE)
+            mds = self.fs.get_rank()
+
+            def mount_a_reconnected():
+                # The MDS flags all sessions at once when it starts to wait for
+                # clients. If mount_b is not flagged that is still to come, and
+                # mount_a not being flagged doesn't mean anything yet.
+                ls_data = self._session_list()
+                return self.get_session(mount_b_client_id, ls_data)['reconnecting'] and \
+                    not self.get_session(mount_a_client_id, ls_data)['reconnecting']
+            self.wait_until_true(mount_a_reconnected, timeout=MDS_RESTART_GRACE)
+
+            # Without a cap in the "child" realm this wouldn't test anything
+            caps = self.fs.mds_asok(['dump', 'inode', hex(ino)])['client_caps']
+            self.assertIn(mount_a_client_id, [c['client_id'] for c in caps])
+
+            # Blocklist the address that the MDS knows the client by
+            addr = self.get_session(mount_a_client_id)['entity']['addr']
+            self.run_ceph_cmd("osd", "blocklist", "add", f"{addr['addr']}/{addr['nonce']}")
+            self.wait_until_evicted(mount_a_client_id, timeout=MDS_RESTART_GRACE)
+
+            # The session has to go away while the MDS is still in reconnect
+            self.assertTrue(self.get_session(mount_b_client_id)['reconnecting'])
+        finally:
+            self.mount_b.resume_netns()
+
+        # A standby takes over if the MDS crashes, and that one gets to active
+        # since it doesn't know about mount_a anymore. So check that it's still
+        # the same MDS.
+        self.fs.wait_for_state('up:active', timeout=RECONNECT_TIMEOUT + MDS_RESTART_GRACE)
+        self.assertEqual(self.fs.get_rank()['gid'], mds['gid'],
+                         f"mds.{mds['name']} did not survive recovery")
+
+        # mount_b isn't affected by any of this
+        self.mount_b.run_shell(["touch", "parent/child/file"])
+
+        # mount_a is blocklisted, so it needs a new mount
+        self.mount_a.kill_background()
+        self.mount_a.kill_cleanup()
+        self.mount_a.mount_wait()
+        self.mount_a.run_shell(["stat", "parent/child/file"])
+
     def _test_stale_caps(self, write):
         session_timeout = self.fs.get_var("session_timeout")
 
