@@ -4,6 +4,7 @@
 #ifndef CEPH_CLIENT_METASESSION_H
 #define CEPH_CLIENT_METASESSION_H
 
+#include "include/interval_set.h"
 #include "include/types.h"
 #include "include/utime.h"
 #include "include/xlist.h"
@@ -61,6 +62,13 @@ struct MetaSession {
   xlist<MetaRequest*> unsafe_requests;
   std::set<ceph_tid_t> flushing_caps_tids;
 
+  // async creates and unlinks that the mds has not answered yet
+  uint64_t num_async_dirops = 0;
+
+  // Inode numbers that the mds lets us pick for new files. Each one is good for
+  // a single create, even if that fails.
+  interval_set<inodeno_t> delegated_inos;
+
   ceph::ref_t<MClientCapRelease> release;
 
   MetaSession(mds_rank_t mds_num, ConnectionRef con, const entity_addrvec_t& addrs)
@@ -72,6 +80,7 @@ struct MetaSession {
     ceph_assert(flushing_caps.empty());
     ceph_assert(requests.empty());
     ceph_assert(unsafe_requests.empty());
+    ceph_assert(num_async_dirops == 0);
   }
 
   xlist<Inode*> &get_dirty_list() { return dirty_list; }

@@ -3507,7 +3507,8 @@ int RGWRados::Object::Write::_do_write_meta(uint64_t size, uint64_t accounted_si
     meta.set_mtime = real_clock::now();
   }
 
-  if (target->get_bucket_info().obj_lock_enabled() && target->get_bucket_info().obj_lock.has_rule() && meta.flags == PUT_OBJ_CREATE) {
+  if (target->get_bucket_info().obj_lock_enabled() && target->get_bucket_info().obj_lock.has_rule() &&
+      meta.flags == PUT_OBJ_CREATE && meta.apply_default_retention) {
     auto iter = attrs.find(RGW_ATTR_OBJECT_RETENTION);
     if (iter == attrs.end()) {
       real_time lock_until_date = target->get_bucket_info().obj_lock.get_lock_until_date(meta.set_mtime);
@@ -4136,6 +4137,8 @@ static void set_copy_attrs(map<string, bufferlist>& src_attrs,
   }
 }
 
+int fixup_manifest_to_parts_len(const DoutPrefixProvider *dpp, rgw::sal::Attrs &src_attrs);
+
 int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& obj, const DoutPrefixProvider *dpp, optional_yield y)
 {
   RGWObjectCtx octx(this->driver);
@@ -4153,6 +4156,26 @@ int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& obj, c
   if (ret < 0)
     return ret;
 
+  // refuse a cloud-tiered object. a stub's data is in the cloud, so a
+  // rewrite would replace it with an empty object. a temporarily restored
+  // copy needs the tier config in its manifest to become a stub again
+  // when the restore expires, and a rewrite would drop it
+  RGWObjManifest *manifest = nullptr;
+  ret = op_target.get_manifest(dpp, &manifest, y);
+  if (ret < 0)
+    return ret;
+  if (manifest && manifest->is_tier_type_s3()) {
+    ldpp_dout(dpp, 0) << "ERROR: cannot rewrite " << obj
+        << ", it was transitioned to cloud-s3" << dendl;
+    return -ERR_INVALID_OBJECT_STATE;
+  }
+
+  // the copy gets a new manifest, so keep the part lengths of an encrypted
+  // multipart object for decryption
+  ret = fixup_manifest_to_parts_len(dpp, attrset);
+  if (ret < 0)
+    return ret;
+
   attrset.erase(RGW_ATTR_ID_TAG);
   attrset.erase(RGW_ATTR_TAIL_TAG);
   attrset.erase(RGW_ATTR_STORAGE_CLASS);
@@ -4167,7 +4190,9 @@ int RGWRados::rewrite_obj(RGWBucketInfo& dest_bucket_info, const rgw_obj& obj, c
   return copy_obj_data(octx, owner, dest_bucket_info,
                        dest_bucket_info.placement_rule,
                        read_op, obj_size - 1, obj, NULL, mtime,
-                       attrset, 0, real_time(), NULL, NULL, NULL, NULL, dpp, y);
+                       attrset, 0, real_time(), NULL, NULL, NULL, NULL, dpp, y,
+                       0 /* src_accounted_size */, true /* log_op */,
+                       nullptr /* pcanceled */, false /* apply_default_retention */);
 }
 
 
@@ -4709,6 +4734,14 @@ int RGWFetchObjFilter_Default::filter(CephContext *cct,
   return 0;
 }
 
+// when fetching a null version, a destination head that only holds the olh
+// has no null version. its mtime belongs to another version
+static bool is_missing_null_version(const rgw_obj& src_obj, const RGWObjState* state,
+                                    const RGWObjManifest* manifest)
+{
+  return src_obj.key.have_null_instance() && state->is_olh && !manifest;
+}
+
 int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
                const rgw_owner* user_id,
                const rgw_user* perm_check_uid,
@@ -4768,9 +4801,14 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
   rgw::BlockingAioThrottle aio(cct->_conf->rgw_put_obj_min_window_size);
   using namespace rgw::putobj;
   jspan_context no_trace{false, false};
+  // a replica in the same bucket only has the source object's retention. a
+  // replica in another bucket without one gets that bucket's default
+  const bool apply_default_retention = !source_trace_entry ||
+                                       src_obj.bucket != dest_obj.bucket;
   AtomicObjectProcessor processor(&aio, this, dest_bucket_info, nullptr,
                                   owner, dest_obj_ctx, dest_obj, olh_epoch,
-				  tag, rctx.dpp, rctx.y, no_trace);
+				  tag, apply_default_retention,
+				  rctx.dpp, rctx.y, no_trace);
   RGWRESTConn *conn;
   auto& zone_conn_map = svc.zone->get_zone_conn_map();
   auto& zonegroup_conn_map = svc.zone->get_zonegroup_conn_map();
@@ -4884,7 +4922,8 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
     if (ret < 0)
       goto set_err_state;
 
-    if (!real_clock::is_zero(dest_state->mtime)) {
+    if (!real_clock::is_zero(dest_state->mtime) &&
+        !is_missing_null_version(src_obj, dest_state, manifest)) {
       dest_mtime_weight.init(dest_state);
       pmod = &dest_mtime_weight.mtime;
     }
@@ -5114,7 +5153,8 @@ int RGWRados::fetch_remote_obj(RGWObjectCtx& dest_obj_ctx,
       dest_mtime_weight.init(dest_state);
       dest_mtime_weight.high_precision = high_precision_time;
       if (!dest_state->exists ||
-        dest_mtime_weight < set_mtime_weight) {
+          is_missing_null_version(src_obj, dest_state, manifest) ||
+          dest_mtime_weight < set_mtime_weight) {
         ldpp_dout(rctx.dpp, 20) << "retrying writing " << fetched_obj
                                 << " mtime=" << set_mtime << " dest_state->mtime=" << dest_state->mtime
                                 << " dest_state->exists=" << dest_state->exists << dendl;
@@ -5358,6 +5398,15 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
 
   src_attrs.erase(RGW_ATTR_STORAGE_CLASS);
 
+  // the copy was never transitioned or restored
+  src_attrs.erase(RGW_ATTR_CLOUDTIER_STORAGE_CLASS);
+  src_attrs.erase(RGW_ATTR_TRANSITION_TIME);
+  src_attrs.erase(RGW_ATTR_RESTORE_STATUS);
+  src_attrs.erase(RGW_ATTR_RESTORE_TYPE);
+  src_attrs.erase(RGW_ATTR_RESTORE_TIME);
+  src_attrs.erase(RGW_ATTR_RESTORE_EXPIRY_DATE);
+  src_attrs.erase(RGW_ATTR_RESTORE_VERSIONED_EPOCH);
+
   src_attrs.erase(RGW_ATTR_OBJ_REPLICATION_TRACE);
   src_attrs.erase(RGW_ATTR_OBJ_REPLICATION_TIMESTAMP);
   src_attrs.erase(RGW_ATTR_OBJ_REPLICATION_STATUS);
@@ -5447,6 +5496,8 @@ int RGWRados::copy_obj(RGWObjectCtx& src_obj_ctx,
                              << " dest_rule=" << dest_placement.to_str() << " dest_pool=" << dest_pool << dendl;
 
   bool copy_data = (!amanifest) ||
+    // a temporarily restored object keeps the cloud tier in its manifest
+    amanifest->is_tier_type_s3() ||
     (*src_rule != dest_placement) ||
     (src_pool != dest_pool);
 
@@ -5701,7 +5752,8 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
                optional_yield y,
                uint64_t src_accounted_size,
                bool log_op,
-               bool *pcanceled)
+               bool *pcanceled,
+               bool apply_default_retention)
 {
   string tag;
   append_rand_alpha(cct, tag, tag, 32);
@@ -5711,7 +5763,8 @@ int RGWRados::copy_obj_data(RGWObjectCtx& obj_ctx,
   jspan_context no_trace{false, false};
   AtomicObjectProcessor aoproc(aio.get(), this, dest_bucket_info,
                                &dest_placement, owner,
-                               obj_ctx, dest_obj, olh_epoch, tag, dpp, y, no_trace);
+                               obj_ctx, dest_obj, olh_epoch, tag,
+                               apply_default_retention, dpp, y, no_trace);
 
   DataProcessorFilter aoproc_filter(&aoproc);
   RGWGetObj_Filter *filter = &aoproc_filter;
@@ -6073,7 +6126,8 @@ int RGWRados::transition_obj(RGWObjectCtx& obj_ctx,
                       y,
                       0, /* src_accounted_size: unknown here, keep ofs-based size */
                       log_op,
-                      &canceled);
+                      &canceled,
+                      false /* apply_default_retention */);
   if (ret < 0) {
     return ret;
   }
@@ -6124,7 +6178,8 @@ int RGWRados::restore_obj_from_cloud(RGWLCCloudTierCtx& tier_ctx,
    * an engaged 0 would mean "next epoch" and promote over the real latest.
    */
   rgw::putobj::AtomicObjectProcessor processor(aio.get(), this, dest_bucket_info, nullptr,
-                                  owner, obj_ctx, dest_obj_bi, std::nullopt, tag, dpp, y, no_trace);
+                                  owner, obj_ctx, dest_obj_bi, std::nullopt, tag,
+                                  false /* apply_default_retention */, dpp, y, no_trace);
  
   void (*progress_cb)(off_t, void *) = NULL;
   void *progress_data = NULL;
@@ -8197,10 +8252,21 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
    * set the metadata.
    * Hence do not update mtime for any other attr changes */
   real_time mtime = state->mtime;
+  bufferlist internal_mtime_bl;
   if (log_op) {
     // make a tiny adjustment to the existing mtime so that fetch_remote_obj()
     // won't return ERR_NOT_MODIFIED when syncing the modified object
     mtime += ceph::timespan{std::chrono::nanoseconds{1}};
+
+    // sync compares the later of mtime and the internal mtime that a cloud
+    // restore sets, so move that past the previous value as well
+    obj_time_weight weight;
+    weight.init(state);
+    if (weight.mtime >= mtime) {
+      weight.mtime += ceph::timespan{std::chrono::nanoseconds{1}};
+      encode(weight.mtime, internal_mtime_bl);
+      op.setxattr(RGW_ATTR_INTERNAL_MTIME, internal_mtime_bl);
+    }
   }
   struct timespec mtime_ts = real_clock::to_timespec(mtime);
   op.mtime2(&mtime_ts);
@@ -8240,11 +8306,12 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
       int64_t poolid = ioctx.get_id();
 
       /*
-       * Retain Object category as CloudTiered while restore is in
-       * progress or failed or if its temporarily restored copy.
+       * Retain Object category as CloudTiered for a cloud-tiered stub, while
+       * restore is in progress or failed or if its temporarily restored copy.
        * Check new attrs first, fall back to existing attrs for partial updates.
        */
-      RGWObjCategory category = RGWObjCategory::Main;
+      RGWObjCategory category = (manifest && manifest->is_tier_type_s3()) ?
+                                RGWObjCategory::CloudTiered : RGWObjCategory::Main;
       bufferlist rs_bl, rt_bl;
       if (auto it = attrs.find(RGW_ATTR_RESTORE_STATUS); it != attrs.end()) {
         rs_bl = it->second;
@@ -8327,6 +8394,9 @@ int RGWRados::set_attrs(const DoutPrefixProvider *dpp, RGWObjectCtx* octx, RGWBu
 
     for (iter = attrs.begin(); iter != attrs.end(); ++iter) {
       state->attrset[iter->first] = iter->second;
+    }
+    if (internal_mtime_bl.length()) {
+      state->attrset[RGW_ATTR_INTERNAL_MTIME] = std::move(internal_mtime_bl);
     }
 
     auto iter = state->attrset.find(RGW_ATTR_ID_TAG);

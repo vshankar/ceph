@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <string>
 #include <string_view>
+#include <utility>
 
 using namespace std::literals::string_view_literals;
 
@@ -103,6 +104,7 @@ using namespace std::literals::string_view_literals;
 #include "include/compat.h"
 #include "include/stringify.h"
 #include "include/random.h"
+#include "include/scope_guard.h"
 
 #include "Client.h"
 #include "Inode.h"
@@ -282,7 +284,7 @@ int Client::get_fd_inode(int fd, InodeRef *in) {
 dir_result_t::dir_result_t(InodeRef in, const UserPerm& perms, int fd)
   : inode(std::move(in)), offset(0), next_offset(2),
     release_count(0), ordered_count(0), cache_index(0), start_shared_gen(0),
-    perms(perms), fd(fd)
+    perms(perms), fd(fd), dirop_err_seq(inode->dirop_err.sample())
   { }
 
 void dir_result_t::dentry::print(std::ostream& os) const
@@ -445,6 +447,8 @@ Client::Client(Messenger *m, MonClient *mc, Objecter *objecter_)
 
   fscrypt_as = cct->_conf.get_val<bool>(
     "client_fscrypt_as");
+
+  configure_async_dirops();
 
   if (cct->_conf->client_acl_type == "posix_acl")
     acl_type = POSIX_ACL;
@@ -774,6 +778,20 @@ void Client::_finish_init()
     plb.add_time_avg(l_c_fscrypt_rd_lat, "fscrypt_rd_lat", "Overall fscrypt read latency");
     plb.add_time_avg(l_c_fscrypt_wr_lat, "fscrypt_wr_lat", "Overall fscrypt write latency");
     plb.add_u64_counter(l_c_mds_req_rmtree, "mds_req_rmtree", "MDS recursive unlink requests");
+    plb.add_u64_counter(l_c_async_create, "async_create", "Creates that did not wait for the MDS");
+    plb.add_u64_counter(l_c_async_unlink, "async_unlink", "Unlinks that did not wait for the MDS");
+    plb.add_u64(l_c_async_dirops, "async_dirops", "Async creates and unlinks waiting for a reply");
+    plb.add_u64_counter(l_c_async_dirop_err, "async_dirop_err", "Async creates and unlinks that failed");
+    plb.add_u64_counter(l_c_async_dirop_no_caps, "async_dirop_no_caps",
+                        "Creates and unlinks that were not async for lack of caps");
+    plb.add_u64_counter(l_c_async_dirop_limit, "async_dirop_limit",
+                        "Creates and unlinks that were not async because of client_async_dirops_max");
+    plb.add_u64_counter(l_c_async_dirop_other, "async_dirop_other",
+                        "Creates and unlinks that were not async for another reason");
+    plb.add_u64_counter(l_c_async_create_no_ino, "async_create_no_ino",
+                        "Creates that were not async because no inode number was left");
+    plb.add_u64_counter(l_c_async_create_no_layout, "async_create_no_layout",
+                        "Creates that were not async because the layout was not known");
     logger.reset(plb.create_perf_counters());
     cct->get_perfcounters_collection()->add(logger.get());
 
@@ -1276,6 +1294,11 @@ Inode * Client::add_update_inode(InodeStat *st, utime_t from,
   int issued;
   in->caps_issued(&issued);
   issued |= in->caps_dirty();
+  if (in->is_being_created()) {
+    // What we have is only what we expected the mds to do. Keep just what was
+    // changed after that.
+    issued = in->caps_dirty();
+  }
   int new_issued = ~issued & (int)st->cap.caps;
 
   bool need_snapdir_attr_refresh = false;
@@ -1378,6 +1401,8 @@ Inode * Client::add_update_inode(InodeStat *st, utime_t from,
     if (in->is_dir() &&
 	(st->cap.caps & CEPH_CAP_FILE_SHARED) &&
 	(issued & CEPH_CAP_FILE_EXCL) == 0 &&
+        // the mds may not have seen the files yet that we are creating
+        in->async_dirops.empty() &&
 	in->dirstat.nfiles == 0 &&
 	in->dirstat.nsubdirs == 0) {
       ldout(cct, 10) << " marking (I_COMPLETE|I_DIR_ORDERED) on empty dir " << *in << dendl;
@@ -1642,8 +1667,11 @@ void Client::update_dentry_lease(Dentry *dn, LeaseStat *dlease, utime_t from, Me
     }
   }
   dn->cap_shared_gen = dn->dir->parent_inode->shared_gen;
-  if (dlease->mask & CEPH_LEASE_PRIMARY_LINK)
+  if (dlease->mask & CEPH_LEASE_PRIMARY_LINK) {
     dn->mark_primary();
+  } else {
+    dn->clear_primary();
+  }
   dn->alternate_name = std::move(dlease->alternate_name);
 }
 
@@ -2016,7 +2044,14 @@ Inode* Client::insert_trace(MetaRequest *request, MetaSession *session)
     mds_rank_t from_mds = mds_rank_t(reply->get_source().num());
     update_dir_dist(diri, &dst, from_mds);  // dir stat info is attached to ..
 
-    if (in) {
+    auto op_it = diri->async_dirops.find(dname);
+    if (op_it != diri->async_dirops.end() && op_it->second != request) {
+      // The mds may have sent this before it got to our async op, and then the
+      // reply says what was there earlier. Only the op's own reply counts.
+      ldout(cct, 10) << " async op " << op_it->second->get_tid() << " on '"
+                     << dname << "' is pending, not touching the dentry"
+                     << dendl;
+    } else if (in) {
       Dir *dir = diri->open_dir();
       insert_dentry_inode(dir, dname, &dlease, in, request->sent_stamp, session,
                           (op == CEPH_MDS_OP_RENAME) ? request->old_dentry() : NULL);
@@ -2117,6 +2152,10 @@ Inode* Client::insert_trace(MetaRequest *request, MetaSession *session)
       // pin the target inode if its parent dentry is not pinned
       request->set_other_inode(in);
     }
+  }
+
+  if (op == CEPH_MDS_OP_CREATE && request->created_ino && in && diri) {
+    remember_new_file_layout(request, diri, in, session);
   }
 
   if (realm)
@@ -2296,39 +2335,40 @@ void Client::dump_mds_requests(Formatter *f)
   f->close_section();
 }
 
+// The reply to a CREATE tells if there is a new file, and it may bring inode
+// numbers for later ones.
+void Client::parse_create_reply(MetaRequest *request, MetaSession *session)
+{
+  const auto& extra_bl = request->reply->get_extra_bl();
+  if (extra_bl.length() == 0) {
+    return;
+  }
+  auto p = extra_bl.cbegin();
+  // Check size to determine how to decode payload from mds
+  if (extra_bl.length() > 8 &&
+      session->mds_features.test(CEPHFS_FEATURE_DELEG_INO)) {
+    openc_response_t ocres;
+    decode(ocres, p);
+    request->created_ino = ocres.created_ino;
+    session->delegated_inos.union_of(ocres.delegated_inos);
+    ldout(cct, 10) << __func__ << " delegated_inos: " << ocres.delegated_inos
+                   << dendl;
+  } else {
+    // u64 containing number of created ino
+    decode(request->created_ino, p);
+  }
+  ldout(cct, 10) << __func__ << " created ino " << request->created_ino << dendl;
+}
+
 int Client::verify_reply_trace(int r, MetaSession *session,
 			       MetaRequest *request, const MConstRef<MClientReply>& reply,
 			       InodeRef *ptarget, bool *pcreated,
 			       const UserPerm& perms)
 {
   // check whether this request actually did the create, and set created flag
-  bufferlist extra_bl;
-  inodeno_t created_ino;
-  bool got_created_ino = false;
+  const inodeno_t created_ino = request->created_ino;
+  const bool got_created_ino = created_ino != inodeno_t();
   std::unordered_map<vinodeno_t, Inode*>::iterator p;
-
-  extra_bl = reply->get_extra_bl();
-  if (extra_bl.length()) {
-    // Check size to determine how to decode payload from mds
-    if (extra_bl.length() > 8 && session->mds_features.test(CEPHFS_FEATURE_DELEG_INO)) {
-     struct openc_response_t	ocres;
-
-     decode(ocres, extra_bl);
-     created_ino = ocres.created_ino;
-     /*
-      * The userland cephfs client doesn't have a way to do an async create
-      * (yet), so just discard delegated_inos for now. Eventually we should
-      * store them and use them in create calls, even if they are synchronous,
-      * if only for testing purposes.
-      */
-     ldout(cct, 10) << "delegated_inos: " << ocres.delegated_inos << dendl;
-    } else {
-     // u64 containing number of created ino
-     decode(created_ino, extra_bl);
-    }
-    ldout(cct, 10) << "make_request created ino " << created_ino << dendl;
-    got_created_ino = true;
-  }
 
   if (pcreated)
     *pcreated = got_created_ino;
@@ -2433,6 +2473,23 @@ int Client::make_request(MetaRequest *request,
     request->set_oldest_client_tid(oldest_tid);
   }
 
+  // An op can't go async while another thread works on the same name.
+  DentryRef dn(request->dentry()), old_dn(request->old_dentry());
+  if (dn) {
+    dn->num_requests++;
+  }
+  if (old_dn) {
+    old_dn->num_requests++;
+  }
+  auto uncount = make_scope_guard([&dn, &old_dn] {
+    if (dn) {
+      dn->num_requests--;
+    }
+    if (old_dn) {
+      old_dn->num_requests--;
+    }
+  });
+
   // hack target mds?
   if (use_mds >= 0)
     request->resend_mds = use_mds;
@@ -2450,6 +2507,14 @@ int Client::make_request(MetaRequest *request,
     // set up wait cond
     ceph::condition_variable caller_cond;
     request->caller_cond = &caller_cond;
+
+    if (auto *op = find_async_dirop(request); op) {
+      // Then look at everything again, the op may have failed.
+      ldout(cct, 10) << " waiting for async " << ceph_mds_op_name(op->get_op())
+                     << " " << op->get_tid() << dendl;
+      wait_on_context_list(op->waitfor_reply);
+      continue;
+    }
 
     // choose mds
     Inode *hash_diri = NULL;
@@ -2496,6 +2561,20 @@ int Client::make_request(MetaRequest *request,
       break;
     }
 
+    // Once the mds has seen the request it's too late to change our mind, so
+    // only the first attempt can go async.
+    if (std::exchange(request->try_async, false) &&
+        send_async_dirop(request, session.get())) {
+      if (ptarget) {
+        *ptarget = request->target;
+      }
+      if (pcreated) {
+        *pcreated = request->created_ino != inodeno_t();
+      }
+      put_request(request);
+      return 0;
+    }
+
     // send request.
     send_request(request, session.get());
 
@@ -2521,7 +2600,6 @@ int Client::make_request(MetaRequest *request,
     ceph_assert(request->aborted());
     ceph_assert(!request->got_unsafe);
     r = request->get_abort_code();
-    request->item.remove_myself();
     unregister_request(request);
     put_request(request);
     return r;
@@ -2545,6 +2623,14 @@ int Client::make_request(MetaRequest *request,
   if (pdirbl)
     *pdirbl = reply->get_extra_bl();
 
+  update_request_stats(request);
+
+  put_request(request);
+  return r;
+}
+
+void Client::update_request_stats(MetaRequest *request)
+{
   // -- log times --
   utime_t lat = mono_clock_now();
   lat -= request->sent_stamp;
@@ -2552,13 +2638,31 @@ int Client::make_request(MetaRequest *request,
 
   ++nr_metadata_request;
   update_io_stat_metadata(lat);
+}
 
-  put_request(request);
-  return r;
+// put a request on the lists that fsync and syncfs wait for
+void Client::register_unsafe_request(MetaRequest *req, MetaSession *session)
+{
+  session->unsafe_requests.push_back(&req->unsafe_item);
+  if (is_dir_operation(req)) {
+    Inode *dir = req->inode();
+    ceph_assert(dir);
+    dir->unsafe_ops.push_back(&req->unsafe_dir_item);
+  }
+  if (req->target) {
+    req->target->unsafe_ops.push_back(&req->unsafe_target_item);
+  }
 }
 
 void Client::unregister_request(MetaRequest *req)
 {
+  req->item.remove_myself();
+  if (req->unsafe_item.remove_myself()) {
+    req->unsafe_dir_item.remove_myself();
+    req->unsafe_target_item.remove_myself();
+    signal_context_list(req->waitfor_safe);
+  }
+
   mds_requests.erase(req->tid);
   if (req->tid == oldest_tid) {
     map<ceph_tid_t, MetaRequest*>::iterator p = mds_requests.upper_bound(oldest_tid);
@@ -2575,6 +2679,22 @@ void Client::unregister_request(MetaRequest *req)
     }
   }
   put_request(req);
+}
+
+// The caller of this request believes that it is done, but it is not. Report
+// that from the next fsync of the directory or file, and from sync_fs().
+void Client::set_late_err(MetaRequest *req, int r)
+{
+  lderr(cct) << "lost " << ceph_mds_op_name(req->get_op()) << " "
+             << req->get_tid() << " on " << req->get_filepath() << ": "
+             << cpp_strerror(r) << dendl;
+  if (is_dir_operation(req)) {
+    req->inode()->set_async_err(r);
+  }
+  if (req->target) {
+    req->target->set_async_err(r);
+  }
+  sync_fs_err = r;
 }
 
 void Client::put_request(MetaRequest *request)
@@ -2812,6 +2932,11 @@ MetaSessionRef Client::_open_mds_session(mds_rank_t mds)
   auto m = make_message<MClientSession>(CEPH_SESSION_REQUEST_OPEN);
   m->metadata = metadata;
   m->supported_features = myfeatures;
+  if (!(async_dirop_caps & CEPH_CAP_DIR_CREATE)) {
+    // The mds has only so many inode numbers for a session. Those that it gives
+    // to us are missing for the creates that let the mds pick one.
+    m->supported_features.erase(CEPHFS_FEATURE_DELEG_INO);
+  }
   m->metric_spec = feature_bitset_t(CEPHFS_METRIC_FEATURES_ALL);
   session->con->send_message2(std::move(m));
   return session;
@@ -2836,7 +2961,7 @@ void Client::_closed_mds_session(MetaSession *s, int err, bool rejected)
   signal_context_list(s->waiting_for_open);
   mount_cond.notify_all();
   remove_session_caps(s, err);
-  kick_requests_closed(s);
+  kick_requests_closed(s, err ? err : -EIO);
   mds_ranks_closing.erase(s->mds_num);
   if (s->state == MetaSession::STATE_CLOSED)
     mds_sessions.erase(s->mds_num);
@@ -3064,6 +3189,11 @@ void Client::send_request(MetaRequest *request, MetaSession *session,
     if (request->target)
       r->head.ino = request->target->ino;
   } else {
+    if (request->async) {
+      r->set_async_op();
+      if (request->target)
+        r->head.ino = request->target->ino;
+    }
     encode_cap_releases(request, mds);
     if (drop_cap_releases) // we haven't send cap reconnect yet, drop cap releases
       request->cap_releases.clear();
@@ -3162,7 +3292,9 @@ ref_t<MClientRequest> Client::build_client_request(MetaRequest *request, mds_ran
     if ((old_version && request->retry_attempt >= old_max_retry) ||
         (uint32_t)request->retry_attempt >= UINT32_MAX) {
       request->abort(-EMULTIHOP);
-      request->caller_cond->notify_all();
+      if (request->caller_cond) {
+        request->caller_cond->notify_all();
+      }
       ldout(cct, 1) << __func__ << " request tid " << request->tid
                     << " retry seq overflow" << ", abort it" << dendl;
       return nullptr;
@@ -3234,6 +3366,31 @@ void Client::handle_client_request_forward(const MConstRef<MClientRequestForward
   MetaRequest *request = it->second;
   ceph_assert(request);
 
+  if (request->async_pending) {
+    // This doesn't happen as long as the mds keeps the directory while we have
+    // caps for async ops in it.
+    const mds_rank_t dest = fwd->get_dest_mds();
+    lderr(cct) << __func__ << " mds." << mds << " forwarded async request "
+               << tid << " to mds." << dest << dendl;
+
+    if (request->get_op() == CEPH_MDS_OP_UNLINK && have_open_session(dest) &&
+        fwd->get_num_fwd() > request->num_fwd) {
+      // The other mds can do this just as well.
+      auto& dest_session = mds_sessions.at(dest);
+      session->num_async_dirops--;
+      dest_session->num_async_dirops++;
+      dest_session->unsafe_requests.push_back(&request->unsafe_item);
+      request->num_fwd = fwd->get_num_fwd();
+      request->retry_attempt = 0;
+      send_request(request, dest_session.get());
+      return;
+    }
+    // But a new file has an inode number that only this mds may use.
+    finish_async_dirop(request, session.get(), -EIO);
+    unregister_request(request);
+    return;
+  }
+
   /*
    * Avoid inifinite retrying after overflow.
    *
@@ -3245,7 +3402,9 @@ void Client::handle_client_request_forward(const MConstRef<MClientRequestForward
   auto num_fwd = fwd->get_num_fwd();
   if (num_fwd <= request->num_fwd || (uint32_t)num_fwd >= UINT32_MAX) {
     request->abort(-EMULTIHOP);
-    request->caller_cond->notify_all();
+    if (request->caller_cond) {
+      request->caller_cond->notify_all();
+    }
     ldout(cct, 0) << __func__ << " request tid " << tid << " new num_fwd "
       << num_fwd << " old num_fwd " << request->num_fwd << ", fwd seq overflow"
       << ", abort it" << dendl;
@@ -3267,7 +3426,9 @@ void Client::handle_client_request_forward(const MConstRef<MClientRequestForward
   request->item.remove_myself();
   request->num_fwd = num_fwd;
   request->resend_mds = fwd->get_dest_mds();
-  request->caller_cond->notify_all();
+  if (request->caller_cond) {
+    request->caller_cond->notify_all();
+  }
 }
 
 bool Client::is_dir_operation(MetaRequest *req)
@@ -3322,26 +3483,28 @@ void Client::handle_client_reply(const MConstRef<MClientReply>& reply)
 
   ceph_assert(!request->reply);
   request->reply = reply;
+  if (request->get_op() == CEPH_MDS_OP_CREATE) {
+    parse_create_reply(request, session.get());
+  }
+  // set already if this is an async create
+  InodeRef new_file = request->target;
   insert_trace(request, session.get());
 
   // Handle unsafe reply
   if (!is_safe) {
     request->got_unsafe = true;
-    session->unsafe_requests.push_back(&request->unsafe_item);
-    if (is_dir_operation(request)) {
-      Inode *dir = request->inode();
-      ceph_assert(dir);
-      dir->unsafe_ops.push_back(&request->unsafe_dir_item);
-    }
-    if (request->target) {
-      InodeRef &in = request->target;
-      in->unsafe_ops.push_back(&request->unsafe_target_item);
+    if (!request->async) {  // those are registered when they are sent
+      register_unsafe_request(request, session.get());
     }
   }
 
   // Only signal the caller once (on the first reply):
   // Either its an unsafe reply, or its a safe reply and no unsafe reply was sent.
-  if (!is_safe || !request->got_unsafe) {
+  if (request->async) {
+    if (!handle_async_reply(request, session.get(), new_file)) {
+      return;
+    }
+  } else if (!is_safe || !request->got_unsafe) {
     ceph::condition_variable cond;
     request->dispatch_cond = &cond;
 
@@ -3364,13 +3527,6 @@ void Client::handle_client_reply(const MConstRef<MClientReply>& reply)
   if (is_safe) {
     // the filesystem change is committed to disk
     // we're done, clean up
-    if (request->got_unsafe) {
-      request->unsafe_item.remove_myself();
-      request->unsafe_dir_item.remove_myself();
-      request->unsafe_target_item.remove_myself();
-      signal_context_list(request->waitfor_safe);
-    }
-    request->item.remove_myself();
     unregister_request(request);
   }
   if (is_unmounting())
@@ -3709,11 +3865,21 @@ void Client::send_reconnect(MetaSession *session)
   session->readonly = false;
 
   session->release.reset();
+  // the new mds will give us others
+  session->delegated_inos.clear();
 
   // reset my cap seq number
   session->seq = 0;
   //connect to the mds' offload targets
   connect_mds_targets(mds);
+  // The new mds handles our async ops before anything that other clients send,
+  // so we don't have to protect them any longer. And it may want Fx back while
+  // it does that. Not put_cap_ref(), as it would talk to the mds.
+  for (const auto& req : session->unsafe_requests) {
+    if (int caps = std::exchange(req->async_caps, 0); caps) {
+      req->inode()->put_cap_ref(caps);
+    }
+  }
   //make sure unsafe requests get saved
   resend_unsafe_requests(session);
 
@@ -3757,6 +3923,10 @@ void Client::send_reconnect(MetaSession *session)
 	cap.gen = session->cap_gen;
 	cap.issued = cap.implemented = CEPH_CAP_PIN;
       } else {
+        if (in->is_dir()) {
+          // these came with a lock cache, and that died with the old mds
+          cap.implemented &= ~CEPH_CAP_ANY_DIR_OPS;
+        }
 	cap.issued = cap.implemented;
       }
       snapid_t snap_follows = 0;
@@ -3817,10 +3987,13 @@ void Client::kick_requests(MetaSession *session)
 
 void Client::resend_unsafe_requests(MetaSession *session)
 {
+  // This includes the async requests without a reply. The mds queues them
+  // together with the others for replay, so keep the order of the list. The cap
+  // reconnect message is still to come, so no cap releases here either.
   for (xlist<MetaRequest*>::iterator iter = session->unsafe_requests.begin();
        !iter.end();
        ++iter)
-    send_request(*iter, session);
+    send_request(*iter, session, true);
 
   // also re-send old requests when MDS enters reconnect stage. So that MDS can
   // process completed requests in clientreplay stage.
@@ -3828,7 +4001,7 @@ void Client::resend_unsafe_requests(MetaSession *session)
        p != mds_requests.end();
        ++p) {
     MetaRequest *req = p->second;
-    if (req->got_unsafe)
+    if (req->got_unsafe || req->async)
       continue;
     if (req->aborted())
       continue;
@@ -3839,29 +4012,55 @@ void Client::resend_unsafe_requests(MetaSession *session)
   }
 }
 
-void Client::wait_unsafe_requests()
+// Add a sub to gather for every request on the list. It is not enough to wait
+// for the last one: another mds may be slower with an older request.
+static void gather_unsafe_requests(const xlist<MetaRequest*>& reqs,
+                                   C_GatherBuilder& gather)
 {
-  list<MetaRequest*> last_unsafe_reqs;
-  for (const auto &p : mds_sessions) {
-    const auto s = p.second;
-    if (!s->unsafe_requests.empty()) {
-      MetaRequest *req = s->unsafe_requests.back();
-      req->get();
-      last_unsafe_reqs.push_back(req);
-    }
-  }
-
-  for (list<MetaRequest*>::iterator p = last_unsafe_reqs.begin();
-       p != last_unsafe_reqs.end();
-       ++p) {
-    MetaRequest *req = *p;
-    if (req->unsafe_item.is_on_list())
-      wait_on_context_list(req->waitfor_safe);
-    put_request(req);
+  for (const auto& req : reqs) {
+    req->waitfor_safe.push_back(gather.new_sub());
   }
 }
 
-void Client::kick_requests_closed(MetaSession *session)
+// The same for the first reply of the async ones.
+static void gather_async_dirops(const xlist<MetaRequest*>& reqs,
+                                C_GatherBuilder& gather)
+{
+  for (const auto& req : reqs) {
+    if (req->async_pending) {
+      req->waitfor_reply.push_back(gather.new_sub());
+    }
+  }
+}
+
+// Wait until the mds has answered all async ops on this file or directory.
+// After that they are in its journal, even though not on disk yet.
+void Client::wait_async_dirops(Inode *in)
+{
+  C_GatherBuilder gather(cct);
+  gather_async_dirops(in->unsafe_ops, gather);
+  wait_on_gather(gather);
+}
+
+void Client::wait_async_dirops()
+{
+  C_GatherBuilder gather(cct);
+  for (const auto &p : mds_sessions) {
+    gather_async_dirops(p.second->unsafe_requests, gather);
+  }
+  wait_on_gather(gather);
+}
+
+void Client::wait_unsafe_requests()
+{
+  C_GatherBuilder gather(cct);
+  for (const auto &p : mds_sessions) {
+    gather_unsafe_requests(p.second->unsafe_requests, gather);
+  }
+  wait_on_gather(gather);
+}
+
+void Client::kick_requests_closed(MetaSession *session, int err)
 {
   ldout(cct, 10) << __func__ << " for mds." << session->mds_num << dendl;
   for (map<ceph_tid_t, MetaRequest*>::iterator p = mds_requests.begin();
@@ -3873,27 +4072,16 @@ void Client::kick_requests_closed(MetaSession *session)
 	req->kick = true;
 	req->caller_cond->notify_all();
       }
-      req->item.remove_myself();
-      if (req->got_unsafe) {
-	lderr(cct) << __func__ << " removing unsafe request " << req->get_tid() << dendl;
-	req->unsafe_item.remove_myself();
-	if (is_dir_operation(req)) {
-	  Inode *dir = req->inode();
-	  ceph_assert(dir);
-	  dir->set_async_err(-EIO);
-	  lderr(cct) << "kick_requests_closed drop req of inode(dir) : "
-		     <<  dir->ino  << " " << req->get_tid() << dendl;
-	  req->unsafe_dir_item.remove_myself();
-	}
-	if (req->target) {
-	  InodeRef &in = req->target;
-	  in->set_async_err(-EIO);
-	  lderr(cct) << "kick_requests_closed drop req of inode : "
-		     <<  in->ino  << " " << req->get_tid() << dendl;
-	  req->unsafe_target_item.remove_myself();
-	}
-	signal_context_list(req->waitfor_safe);
+      if (req->async_pending) {
+        // Don't try again on a new session. By then somebody else may have put
+        // something new under this name.
+        finish_async_dirop(req, session, err);
+        unregister_request(req);
+      } else if (req->got_unsafe) {
+        set_late_err(req, err);
 	unregister_request(req);
+      } else {
+        req->item.remove_myself();
       }
     }
   }
@@ -4160,7 +4348,7 @@ void Client::get_cap_ref(Inode *in, int cap)
     ldout(cct, 5) << __func__ << " got first FILE_BUFFER ref on " << *in << dendl;
     in->iget();
   }
-  if ((cap & CEPH_CAP_FILE_CACHE) &&
+  if (!in->is_dir() && (cap & CEPH_CAP_FILE_CACHE) &&
       in->cap_refs[CEPH_CAP_FILE_CACHE] == 0) {
     ldout(cct, 5) << __func__ << " got first FILE_CACHE ref on " << *in << dendl;
     in->iget();
@@ -4198,7 +4386,7 @@ void Client::put_cap_ref(Inode *in, int cap)
 	}
       }
     }
-    if (last & CEPH_CAP_FILE_CACHE) {
+    if (!in->is_dir() && (last & CEPH_CAP_FILE_CACHE)) {
       ldout(cct, 5) << __func__ << " dropped last FILE_CACHE ref on " << *in << dendl;
       ++put_nref;
 
@@ -4225,6 +4413,9 @@ int Client::get_caps(Fh *fh, int need, int want, int *phave, loff_t endoff)
     return r;
 
   while (1) {
+    if (fh->lost)
+      return -EIO;
+
     int file_wanted = in->caps_file_wanted();
     if ((file_wanted & need) != need) {
       ldout(cct, 10) << "get_caps " << *in << " need " << ccap_string(need)
@@ -4353,6 +4544,428 @@ void Client::cap_delay_requeue(Inode *in)
 
   in->hold_caps_until = ceph::coarse_mono_clock::now() + caps_release_delay;
   delayed_list.push_back(&in->delay_cap_item);
+}
+
+void Client::configure_async_dirops()
+{
+  async_dirops_max = cct->_conf.get_val<uint64_t>("client_async_dirops_max");
+  async_dirop_caps = 0;
+  if (cct->_conf.get_val<bool>("client_async_dirops")) {
+    auto mask = cct->_conf.get_val<uint64_t>("client_async_dirop_mask");
+    if (mask & 1) {
+      async_dirop_caps |= CEPH_CAP_DIR_UNLINK;
+    }
+    if (mask & 2) {
+      async_dirop_caps |= CEPH_CAP_DIR_CREATE;
+    }
+  }
+}
+
+// Called for every create and unlink in a directory. More are likely to
+// follow, so ask the mds for the caps that let us do them async.
+void Client::touch_dirop(Inode *diri)
+{
+  if (!async_dirop_caps) {
+    return;
+  }
+  // same as the default of caps_wanted_delay_max in the kernel client
+  diri->want_dirop_caps_until =
+    ceph::coarse_mono_clock::now() + std::chrono::seconds(60);
+  // check_caps() gives the caps back when the directory has become idle
+  cap_delay_requeue(diri);
+}
+
+int Client::dirop_caps_wanted(const Inode *diri) const
+{
+  if (!async_dirop_caps || is_unmounting() ||
+      ceph::coarse_mono_clock::now() >= diri->want_dirop_caps_until) {
+    return 0;
+  }
+  return CEPH_CAP_ANY_SHARED | CEPH_CAP_FILE_EXCL | async_dirop_caps;
+}
+
+// Do our mds auth caps let this user change the directory? If we can't tell,
+// the caller has to wait for the answer of the mds.
+bool Client::mds_allows_dirop(MetaRequest *req, MetaSession *session)
+{
+  if (!session->mds_features.test(CEPHFS_FEATURE_MDS_AUTH_CAPS_CHECK)) {
+    return false;
+  }
+  for (const auto& auth : cap_auths) {
+    // for these the mds also checks the mode bits, with rules of its own
+    if (auth.match.uid != MDSCapMatch::MDS_AUTH_UID_ANY) {
+      return false;
+    }
+  }
+  std::string path;
+  return make_absolute_path_string(req->inode(), path) &&
+         mds_check_access(path, req->perms, MAY_WRITE) == 0;
+}
+
+// Checks that are the same for create and unlink. The caps keep everybody else
+// out of the directory, so what we have cached is right. Beyond that, nothing
+// that we know of may make the mds refuse the op: the caller will be gone.
+bool Client::can_go_async(MetaRequest *req, MetaSession *session, int need)
+{
+  if (!(async_dirop_caps & need)) {
+    return false;
+  }
+  Inode *diri = req->inode();
+  need |= CEPH_CAP_FILE_EXCL | CEPH_CAP_FILE_SHARED;
+  if (!diri->auth_cap || diri->auth_cap->session != session ||
+      (diri->caps_issued() & need) != need) {
+    logger->inc(l_c_async_dirop_no_caps);
+    return false;
+  }
+  if (session->num_async_dirops >= async_dirops_max) {
+    logger->inc(l_c_async_dirop_limit);
+    return false;
+  }
+  if (session->state != MetaSession::STATE_OPEN || session->readonly ||
+      req->dentry()->num_requests > 1 ||
+      diri->is_fscrypt_enabled() || diri->is_under_quarantine() ||
+      !mds_allows_dirop(req, session)) {
+    logger->inc(l_c_async_dirop_other);
+    return false;
+  }
+  return true;
+}
+
+// Send a create or unlink whose caller doesn't have to wait for the reply. If
+// this returns false, nothing has happened and the caller does have to wait.
+bool Client::send_async_dirop(MetaRequest *req, MetaSession *session)
+{
+  ceph_assert(ceph_mutex_is_locked_by_me(client_lock));
+
+  switch (req->get_op()) {
+  case CEPH_MDS_OP_CREATE:
+    return send_async_create(req, session);
+  case CEPH_MDS_OP_UNLINK:
+    return send_async_unlink(req, session);
+  default:
+    ceph_abort_msg("not an async op");
+  }
+}
+
+// Does the caller want something else than the default of the directory?
+static bool asks_for_layout(const MetaRequest *req)
+{
+  const auto& args = req->head.args.open;
+  return args.stripe_unit || args.stripe_count || args.object_size ||
+         (__s32)args.pool >= 0;
+}
+
+void Client::remember_new_file_layout(MetaRequest *req, Inode *diri, Inode *in,
+                                      MetaSession *session)
+{
+  if (!asks_for_layout(req) &&
+      diri->auth_cap && diri->auth_cap->session == session &&
+      (diri->auth_cap->issued & CEPH_CAP_DIR_CREATE)) {
+    diri->new_file_layout = in->layout;
+  }
+}
+
+inodeno_t Client::take_delegated_ino(MetaSession *session)
+{
+  while (!session->delegated_inos.empty()) {
+    inodeno_t ino = session->delegated_inos.range_start();
+    session->delegated_inos.erase(ino);
+    // We can get the same number twice if the first create failed. Skip it if
+    // that file is still open.
+    if (!inode_map.count(vinodeno_t(ino, CEPH_NOSNAP))) {
+      return ino;
+    }
+  }
+  return 0;
+}
+
+bool Client::send_async_create(MetaRequest *req, MetaSession *session)
+{
+  Inode *diri = req->inode();
+  Dentry *dn = req->dentry();
+  auto& args = req->head.args.open;
+
+  if (!can_go_async(req, session, CEPH_CAP_DIR_CREATE)) {
+    return false;
+  }
+  // We must know that there is no such file. We also need As, because mode and
+  // gid of the directory decide about the gid of the file. If new files have
+  // inline data, only the mds can tell which version of it they start with.
+  const bool absent = dn->dir && !dn->inode &&
+                      (dn->cap_shared_gen == diri->shared_gen ||
+                       (diri->flags & I_COMPLETE));
+  if (!absent || !diri->caps_issued_mask(CEPH_CAP_AUTH_SHARED) ||
+      asks_for_layout(req) || mdsmap->get_inline_data_enabled() ||
+      !req->fscrypt_auth.empty() || !req->fscrypt_file.empty()) {
+    logger->inc(l_c_async_dirop_other);
+    return false;
+  }
+  if (!diri->new_file_layout) {
+    logger->inc(l_c_async_create_no_layout);
+    return false;
+  }
+  if (objecter->osdmap_pool_full(mdsmap->get_metadata_pool()) ||
+      objecter->osdmap_pool_full(diri->new_file_layout->pool_id)) {
+    logger->inc(l_c_async_dirop_other);
+    return false;
+  }
+  const inodeno_t ino = take_delegated_ino(session);
+  if (!ino) {
+    logger->inc(l_c_async_create_no_ino);
+    return false;
+  }
+
+  // Make the inode that the mds will make, see Server::prepare_new_inode().
+  const int cmode = ceph_flags_to_mode(args.flags);
+  InodeStat st;
+  st.vino = vinodeno_t(ino, CEPH_NOSNAP);
+  st.version = 1;
+  st.mode = args.mode | S_IFREG;
+  st.uid = req->get_uid();
+  st.gid = (diri->mode & S_ISGID) ? diri->gid : req->get_gid();
+  st.nlink = 1;
+  st.btime = st.ctime = st.mtime = st.atime = req->op_stamp;
+  st.layout = *diri->new_file_layout;
+  st.truncate_seq = 1;
+  st.truncate_size = -1ull;
+  st.inline_version = CEPH_INLINE_NONE;
+  st.xattr_version = 1;
+  if (req->data.length()) {
+    st.xattrbl = req->data;  // default acls
+  } else {
+    encode(std::map<std::string, bufferptr>(), st.xattrbl);
+  }
+  // How far we may write before the mds has answered. All of it is in the first
+  // object, the only one that the mds deletes if it never sees the create.
+  st.max_size = st.layout.stripe_unit;
+
+  // These are the caps that the mds gives to the creator of a file. The first
+  // cap of a new inode always has id 1, see CInode::add_client_cap(). With seq
+  // 0 the one in the reply will look newer.
+  st.cap.cap_id = 1;
+  st.cap.seq = 0;
+  st.cap.mseq = 0;
+  st.cap.realm = diri->snaprealm->ino;
+  st.cap.flags = CEPH_CAP_FLAG_AUTH;
+  st.cap.wanted = ceph_caps_for_mode(cmode);
+  int caps = CEPH_CAP_PIN | CEPH_CAP_ANY_SHARED | CEPH_CAP_AUTH_EXCL |
+             CEPH_CAP_XATTR_EXCL | CEPH_CAP_ANY_FILE_RD;
+  if (cmode & CEPH_FILE_MODE_WR) {
+    caps |= CEPH_CAP_ANY_FILE_WR;
+  }
+  st.cap.caps = caps;
+
+  Inode *in = add_update_inode(&st, req->op_stamp, session, req->perms);
+  req->target = in;
+  req->created_ino = ino;
+  // If the name is taken after all, that is an error and not a file to open.
+  args.flags = args.flags | CEPH_O_EXCL;
+
+  start_async_dirop(req, session, CEPH_CAP_FILE_EXCL | CEPH_CAP_DIR_CREATE);
+  in->async_op = req;
+  send_request(req, session);
+  logger->inc(l_c_async_create);
+
+  clear_dir_complete_and_ordered(diri, false);
+  link(dn->dir, dn->name, in, dn);
+  dn->mark_primary();
+  dn->cap_shared_gen = diri->shared_gen;
+  dn->alternate_name = req->alternate_name;
+  return true;
+}
+
+bool Client::send_async_unlink(MetaRequest *req, MetaSession *session)
+{
+  Inode *diri = req->inode();
+  Inode *in = req->other_inode();
+  Dentry *dn = req->dentry();
+
+  if (!can_go_async(req, session, CEPH_CAP_DIR_UNLINK)) {
+    return false;
+  }
+  // Only for the primary link. With a hard link the mds may have to wait until
+  // a directory is unfrozen, and the freeze may be waiting for our caps.
+  if (!dn->dir || dn->inode != in || dn->cap_shared_gen != diri->shared_gen ||
+      !dn->primary_link || in->is_dir() || in->async_op) {
+    logger->inc(l_c_async_dirop_other);
+    return false;
+  }
+
+  start_async_dirop(req, session, CEPH_CAP_FILE_EXCL | CEPH_CAP_DIR_UNLINK);
+  in->async_op = req;
+  send_request(req, session);
+  logger->inc(l_c_async_unlink);
+
+  // This leaves a negative dentry that is valid as long as we have Fs.
+  clear_dir_complete_and_ordered(diri, false);
+  unlink(dn, true, true);  // keep dir, dentry
+  return true;
+}
+
+void Client::start_async_dirop(MetaRequest *req, MetaSession *session, int caps)
+{
+  Inode *diri = req->inode();
+  ldout(cct, 10) << __func__ << " " << ceph_mds_op_name(req->get_op()) << " "
+                 << req->get_tid() << " " << req->get_filepath() << dendl;
+
+  req->async = true;
+  req->async_pending = true;
+  req->caller_cond = nullptr;
+
+  // Until the mds has answered, we don't give these back. That makes other
+  // clients wait when they look at the directory.
+  get_cap_ref(diri, caps);
+  req->async_caps = caps;
+
+  // and this makes our own requests wait when they are about the same name
+  auto [it, inserted] = diri->async_dirops.emplace(req->dentry()->name, req);
+  ceph_assert(inserted);
+
+  // for fsync and syncfs
+  register_unsafe_request(req, session);
+  session->num_async_dirops++;
+  logger->inc(l_c_async_dirops);
+
+  // what the mds will do too
+  diri->mtime = std::max(diri->mtime, req->op_stamp);
+  diri->ctime = std::max(diri->ctime, req->op_stamp);
+  diri->change_attr++;
+}
+
+// The first reply for an async op is here, or there will never be one.
+void Client::finish_async_dirop(MetaRequest *req, MetaSession *session, int r)
+{
+  ceph_assert(req->async_pending);
+  const bool create = req->get_op() == CEPH_MDS_OP_CREATE;
+  Inode *in = create ? req->target.get() : req->other_inode();
+  Inode *diri = req->inode();
+  Dentry *dn = req->dentry();
+  ldout(cct, 10) << __func__ << " " << ceph_mds_op_name(req->get_op()) << " "
+                 << req->get_tid() << " " << req->get_filepath() << " = " << r
+                 << dendl;
+
+  req->async_pending = false;
+  in->async_op = nullptr;
+  diri->async_dirops.erase(dn->name);
+  session->num_async_dirops--;
+  logger->dec(l_c_async_dirops);
+
+  if (r < 0) {
+    logger->inc(l_c_async_dirop_err);
+    set_late_err(req, r);
+    if (create) {
+      lose_new_file(in, dn, r);
+    }
+    // We don't know if there is a file with this name. The next lookup has to
+    // ask the mds.
+    dn->lease_mds = -1;
+    dn->cap_shared_gen = -1;
+    clear_dir_complete_and_ordered(diri, true);
+  } else if (create) {
+    // Now the mds listens to us. If it gave us less than we had expected, treat
+    // that like a revoke and stop using the rest.
+    int excess = 0;
+    if (Cap *cap = in->auth_cap; cap) {
+      excess = cap->implemented & ~cap->issued & get_caps_used(in);
+    }
+    if (excess & CEPH_CAP_FILE_BUFFER) {
+      _flush(in, new C_Client_FlushComplete(this, in));
+    } else if (excess & CEPH_CAP_FILE_CACHE) {
+      _release(in);
+    }
+    check_caps(in, 0);
+    signal_caps_inode(in);
+  }
+
+  if (int caps = std::exchange(req->async_caps, 0); caps) {
+    put_cap_ref(diri, caps);
+  }
+  signal_context_list(req->waitfor_reply);
+}
+
+// The mds didn't create this file, but programs may be using it already. What
+// they have written can't be kept, and all they do with it has to fail now.
+void Client::lose_new_file(Inode *in, Dentry *dn, int r)
+{
+  ldout(cct, 10) << __func__ << " " << *in << dendl;
+
+  if (dn->inode == in) {
+    _schedule_invalidate_dentry_callback(dn, true);
+    unlink(dn, true, true);  // keep dir, dentry
+  }
+  in->dirop_err.set(r);
+  for (auto *fh : in->fhs) {
+    fh->lost = true;
+  }
+  // There is no cap if we have lost the session too.
+  if (in->auth_cap) {
+    lose_cap(in->auth_cap, r);
+  }
+  objectcacher->purge_set(&in->oset);
+  signal_caps_inode(in);
+}
+
+// Nobody waits for the reply of an async request, so do here what
+// make_request() and its callers do for the others. Returns false if the
+// request is not done although this may be the safe reply.
+bool Client::handle_async_reply(MetaRequest *req, MetaSession *session,
+                                const InodeRef& new_file)
+{
+  auto reply = std::move(req->reply);
+  if (!req->async_pending) {
+    return true;  // we know all this from the unsafe reply
+  }
+
+  int r = reply->get_result();
+  if (new_file && r >= 0) {
+    if (reply->get_trace_bl().length() == 0) {
+      // Without a trace the mds hasn't issued any caps to us, so it wouldn't
+      // revoke them either when another client opens the file. This only
+      // happens with mds_inject_traceless_reply_probability. Once the create
+      // is safe, the mds will answer the same request again, with a trace.
+      if (reply->is_safe()) {
+        req->got_unsafe = false;
+        send_request(req, session);
+      }
+      return false;
+    }
+    if (req->target != new_file) {
+      lderr(cct) << __func__ << " mds." << session->mds_num << " created "
+                 << req->get_filepath() << " as " << req->created_ino
+                 << " and not as " << new_file->ino << dendl;
+      r = -EIO;
+    }
+  }
+  req->target = new_file;  // not set if there was an error
+
+  update_request_stats(req);
+  finish_async_dirop(req, session, r);
+  return true;
+}
+
+// Find an async op that has to be answered before this request may be sent,
+// because both are about the same name or file. The mds usually handles them in
+// the order we sent them, but not if the first one has to wait for something.
+MetaRequest *Client::find_async_dirop(const MetaRequest *req)
+{
+  auto find = [this](const filepath& path) -> MetaRequest* {
+    auto it = inode_map.find(vinodeno_t(path.get_ino(), CEPH_NOSNAP));
+    if (it == inode_map.end()) {
+      return nullptr;
+    }
+    const Inode *in = it->second;
+    if (path.depth() == 0) {
+      return in->async_op;
+    }
+    auto p = in->async_dirops.find(path[0]);
+    return p != in->async_dirops.end() ? p->second : nullptr;
+  };
+
+  auto *op = find(req->path);
+  if (!op && req->holds_filepath2()) {
+    op = find(req->get_filepath2());
+  }
+  return op;
 }
 
 void Client::send_cap(Inode *in, MetaSession *session, Cap *cap,
@@ -4547,7 +5160,9 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
   int revoking = implemented & ~issued;
 
   int orig_used = used;
-  used = adjust_caps_used_for_lazyio(used, issued, implemented);
+  if (!in->is_dir()) {
+    used = adjust_caps_used_for_lazyio(used, issued, implemented);
+  }
 
   int retain = wanted | used | CEPH_CAP_PIN;
   if (!is_unmounting() && in->nlink > 0) {
@@ -4570,6 +5185,12 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
 	retain |= CEPH_CAP_ANY_RD;
     }
   }
+  if (in->is_dir()) {
+    // These bits are for async create and unlink here. The mds can't fragment
+    // or export the directory while we have them, so don't keep them longer
+    // than needed.
+    retain &= ~CEPH_CAP_ANY_DIR_OPS | wanted | used;
+  }
 
   ldout(cct, 10) << __func__ << " on " << *in
 	   << " wanted " << ccap_string(wanted)
@@ -4582,10 +5203,13 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
   if (in->snapid != CEPH_NOSNAP)
     return; //snap caps last forever, can't write
 
+  if (in->is_being_created())
+    return; // the mds may not have it yet, finish_async_dirop() will call us
+
   if (in->caps.empty())
     return;   // guard if at end of func
 
-  if (!(orig_used & CEPH_CAP_FILE_BUFFER) &&
+  if (!in->is_dir() && !(orig_used & CEPH_CAP_FILE_BUFFER) &&
       (revoking & used & (CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_LAZYIO))) {
     if (_release(in.get()))
       used &= ~(CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_LAZYIO);
@@ -4604,6 +5228,19 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
 	     << " issued " << ccap_string(cap.issued)
 	     << " implemented " << ccap_string(cap.implemented)
 	     << " revoking " << ccap_string(revoking) << dendl;
+
+    /* are async ops still using what the mds wants back? */
+    if (in->is_dir() && (revoking & cap_used) &&
+	!(in->dirty_caps && (flags & CHECK_CAPS_NODELAY))) {
+      // All we could answer now is "not yet", and that can do harm. The mds may
+      // still have to look at some of the ops, and their cap releases are from
+      // before the revoke. After such an answer they could make it believe that
+      // we have nothing left to give back. put_cap_ref() gets us here again
+      // when the last op has its reply.
+      ldout(cct, 10) << " async ops still use " << ccap_string(revoking & cap_used)
+		     << dendl;
+      continue;
+    }
 
     if (in->wanted_max_size > in->max_size &&
 	in->wanted_max_size > in->requested_max_size &&
@@ -4670,6 +5307,12 @@ void Client::check_caps(const InodeRef& in, unsigned flags)
     send_cap(in.get(), session.get(), &cap, msg_flags, cap_used, wanted, retain,
 	     flushing, flush_tid);
     inc_caps_release();
+  }
+
+  if (in->is_dir() && dirop_caps_wanted(in.get()) &&
+      !in->delay_cap_item.is_on_list()) {
+    // check again later if we still want them
+    cap_delay_requeue(in.get());
   }
 }
 
@@ -4855,6 +5498,22 @@ void Client::wait_on_context_list(std::vector<Context*>& ls)
   l.release();
 }
 
+// wait until all subs of the gather have completed
+void Client::wait_on_gather(C_GatherBuilder& gather)
+{
+  if (!gather.has_subs()) {
+    return;
+  }
+  ceph::condition_variable cond;
+  bool done = false;
+  int r;
+  gather.set_finisher(new C_Cond(cond, &done, &r));
+  gather.activate();
+  std::unique_lock l{client_lock, std::adopt_lock};
+  cond.wait(l, [&done] { return done;});
+  l.release();
+}
+
 void Client::signal_caps_inode(Inode *in)
 {
   // Process the waitfor_caps list
@@ -5033,7 +5692,8 @@ void Client::check_cap_issue(Inode *in, unsigned issued)
 {
   unsigned had = in->caps_issued();
 
-  if ((issued & CEPH_CAP_FILE_CACHE) &&
+  if (!in->is_dir() &&
+      (issued & CEPH_CAP_FILE_CACHE) &&
       !(had & CEPH_CAP_FILE_CACHE))
     in->cache_gen++;
 
@@ -5043,6 +5703,13 @@ void Client::check_cap_issue(Inode *in, unsigned issued)
       in->shared_gen++;
     if (in->is_dir())
       clear_dir_complete_and_ordered(in, true);
+  }
+
+  if (in->is_dir() &&
+      (issued & CEPH_CAP_DIR_CREATE) &&
+      !(had & CEPH_CAP_DIR_CREATE)) {
+    // somebody may have changed it while we didn't have Dc
+    in->new_file_layout.reset();
   }
 }
 
@@ -5205,52 +5872,58 @@ void Client::remove_all_caps(Inode *in)
     remove_cap(&in->caps.begin()->second, true);
 }
 
+// The mds doesn't know this cap (any more), so we can't give it back or flush
+// what is dirty.
+void Client::lose_cap(Cap *cap, int err)
+{
+  InodeRef in(&cap->inode);
+  bool dirty_caps = false;
+  if (in->auth_cap == cap) {
+    dirty_caps = in->dirty_caps | in->flushing_caps;
+    in->wanted_max_size = 0;
+    in->requested_max_size = 0;
+    if (in->has_any_filelocks())
+      in->flags |= I_ERROR_FILELOCK;
+  }
+  auto caps = cap->implemented;
+  if (cap->wanted | cap->issued)
+    in->flags |= I_CAP_DROPPED;
+  remove_cap(cap, false);
+  in->cap_snaps.clear();
+  if (dirty_caps) {
+    lderr(cct) << __func__ << " still has dirty|flushing caps on " << *in << dendl;
+    if (in->flushing_caps) {
+      num_flushing_caps--;
+      in->flushing_cap_tids.clear();
+    }
+    in->flushing_caps = 0;
+    in->mark_caps_clean();
+    put_inode(in.get());
+  }
+  caps &= CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_BUFFER;
+  if (!in->is_dir() && caps && !in->caps_issued_mask(caps, true)) {
+    if (err == -EBLOCKLISTED) {
+      if (in->oset.dirty_or_tx) {
+        lderr(cct) << __func__ << " still has dirty data on " << *in << dendl;
+        in->set_async_err(err);
+      }
+      objectcacher->purge_set(&in->oset);
+    } else {
+      objectcacher->release_set(&in->oset);
+    }
+    _schedule_invalidate_callback(in.get(), 0, 0);
+  }
+
+  ldout(cct, 10) << __func__ << " calling signal_caps_inode" << dendl;
+  signal_caps_inode(in.get());
+}
+
 void Client::remove_session_caps(MetaSession *s, int err)
 {
   ldout(cct, 10) << __func__ << " mds." << s->mds_num << dendl;
 
   while (s->caps.size()) {
-    Cap *cap = *s->caps.begin();
-    InodeRef in(&cap->inode);
-    bool dirty_caps = false;
-    if (in->auth_cap == cap) {
-      dirty_caps = in->dirty_caps | in->flushing_caps;
-      in->wanted_max_size = 0;
-      in->requested_max_size = 0;
-      if (in->has_any_filelocks())
-	in->flags |= I_ERROR_FILELOCK;
-    }
-    auto caps = cap->implemented;
-    if (cap->wanted | cap->issued)
-      in->flags |= I_CAP_DROPPED;
-    remove_cap(cap, false);
-    in->cap_snaps.clear();
-    if (dirty_caps) {
-      lderr(cct) << __func__ << " still has dirty|flushing caps on " << *in << dendl;
-      if (in->flushing_caps) {
-	num_flushing_caps--;
-	in->flushing_cap_tids.clear();
-      }
-      in->flushing_caps = 0;
-      in->mark_caps_clean();
-      put_inode(in.get());
-    }
-    caps &= CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_BUFFER;
-    if (caps && !in->caps_issued_mask(caps, true)) {
-      if (err == -EBLOCKLISTED) {
-	if (in->oset.dirty_or_tx) {
-	  lderr(cct) << __func__ << " still has dirty data on " << *in << dendl;
-	  in->set_async_err(err);
-	}
-	objectcacher->purge_set(&in->oset);
-      } else {
-	objectcacher->release_set(&in->oset);
-      }
-      _schedule_invalidate_callback(in.get(), 0, 0);
-    }
-
-    ldout(cct, 10) << __func__ << " calling signal_caps_inode" << dendl;
-    signal_caps_inode(in.get());
+    lose_cap(*s->caps.begin(), err);
   }
   s->flushing_caps_tids.clear();
   sync_cond.notify_all();
@@ -6524,7 +7197,11 @@ void Client::handle_cap_grant(MetaSession *session, Inode *in, Cap *cap, const M
     else if (revoked & ceph_deleg_caps_for_type(CEPH_DELEGATION_WR))
       in->recall_deleg(true);
 
-    used = adjust_caps_used_for_lazyio(used, cap->issued, cap->implemented);
+    if (in->is_dir()) {
+      used = 0; // no cached data to flush or drop
+    } else {
+      used = adjust_caps_used_for_lazyio(used, cap->issued, cap->implemented);
+    }
     if ((used & revoked & (CEPH_CAP_FILE_BUFFER | CEPH_CAP_FILE_LAZYIO)) &&
 	!_flush(in, new C_Client_FlushComplete(this, in))) {
       // waitin' for flush
@@ -7525,8 +8202,8 @@ void Client::_abort_mds_sessions(int err)
   for (auto p = mds_requests.begin(); p != mds_requests.end(); ) {
     auto req = p->second;
     ++p;
-    // unsafe requests will be removed during close session below.
-    if (req->got_unsafe)
+    // unsafe and async requests will be removed during close session below.
+    if (req->got_unsafe || req->async)
       continue;
 
     req->abort(err);
@@ -7580,6 +8257,7 @@ void Client::_unmount(bool abort)
     objecter->op_cancel_writes(-ENOTCONN);
   } else {
     // flush the mdlog for pending requests, if any
+    wait_async_dirops();
     flush_mdlog_sync();
   }
 
@@ -8761,6 +9439,12 @@ int Client::_getattr(const InodeRef& in, int mask, const UserPerm& perms, bool f
   bool yes = in->caps_issued_mask(mask, true);
 
   ldout(cct, 10) << __func__ << " mask " << ccap_string(mask) << " issued=" << yes << dendl;
+  if ((mask & CEPH_CAP_LINK_SHARED) && in->async_op &&
+      !in->is_being_created()) {
+    // An unlink of this file is on its way. The mds may still send us the old
+    // link count until it has answered that.
+    force = true;
+  }
   if (yes && !force)
     return 0;
 
@@ -8852,6 +9536,12 @@ int Client::_do_setattr(Inode *in, struct ceph_statx *stx, int mask,
 			const UserPerm& perms, InodeRef *inp,
 			std::vector<uint8_t>* aux)
 {
+  if (in->is_dir() && (mask & CEPH_SETATTR_MTIME)) {
+    // Creates and unlinks set mtime too, when the mds gets to them. Those that
+    // came before this call must not overwrite the new time.
+    wait_async_dirops(in);
+  }
+
   int issued = in->caps_issued();
   union ceph_mds_request_args args;
   bool kill_sguid = false;
@@ -12104,6 +12794,10 @@ int64_t Client::_read(Fh *f, int64_t offset, uint64_t size, bufferlist *bl,
   if ((f->mode & CEPH_FILE_MODE_RD) == 0 && !read_for_write)
     return -EBADF;
 
+  // Fr on a directory is for async unlink, don't wait for it in get_caps()
+  if (f->inode->is_dir())
+    return -EISDIR;
+
   // zero bytes read is not supported by osd
   if (size == 0) {
     if (onfinish) {
@@ -13720,7 +14414,6 @@ void Client::C_nonblocking_fsync_state::advance()
                        << " flush_wait " << flush_wait
                        << " flush_completed " << flush_completed
                        << " result " << result
-                       << " waitfor_safe " << waitfor_safe
                        << " onfinish " << onfinish
                        << dendl;
 
@@ -13750,15 +14443,14 @@ void Client::C_nonblocking_fsync_state::advance()
     ldout(clnt->cct, 10) << __func__ <<": in->unsafe_ops=" << in->unsafe_ops.size() << dendl;
 
     if (!syncdataonly && !in->unsafe_ops.empty()) {
-      waitfor_safe = true;
       clnt->flush_mdlog_sync(in);
 
-      advancer = new C_nonblocking_fsync_state_advancer(clnt, this);
-      req = in->unsafe_ops.back();
-      ldout(clnt->cct, 15) << "waiting on unsafe requests, last tid " << req->get_tid() <<  dendl;
-
-      req->get();
-      req->waitfor_safe.push_back(advancer);
+      ldout(clnt->cct, 15) << "waiting on unsafe requests, last tid "
+                           << in->unsafe_ops.back()->get_tid() << dendl;
+      C_GatherBuilder gather(clnt->cct,
+                             new C_nonblocking_fsync_state_advancer(clnt, this));
+      gather_unsafe_requests(in->unsafe_ops, gather);
+      gather.activate();
       // ------------  here is a state machine break point
       return;
     }
@@ -13768,11 +14460,6 @@ void Client::C_nonblocking_fsync_state::advance()
   case 1:
     ldout(clnt->cct, 15) << "Client::C_nonblocking_fsync_state::advance - case 1" << dendl;
     progress = 2;
-
-    if (waitfor_safe) {
-      clnt->put_request(req);
-      waitfor_safe = false;
-    }
 
     if (flush_wait && !flush_completed) {
       // wait on a real reply instead of guessing
@@ -13857,6 +14544,10 @@ void Client::C_nonblocking_fsync_state::advance()
     }
   }
 
+  if (int err = in->dirop_err.take_unreported(); result == 0) {
+    result = err;
+  }
+
   if (result == 0) {
     ldout(clnt->cct, 10) << "ino " << in->ino << " has no uncommitted writes" << dendl;
   } else {
@@ -13910,6 +14601,15 @@ int64_t Client::nonblocking_fsync(Inode *in, bool syncdataonly, Context *onfinis
   ldout(cct, 10) << __func__ << dendl;
 
   std::unique_lock cl(client_lock);
+  // As in _fsync(), async ops have to get their reply first.
+  C_GatherBuilder gather(cct,
+                         new C_nonblocking_fsync_state_advancer(this, state));
+  gather_async_dirops(in->unsafe_ops, gather);
+  if (gather.has_subs()) {
+    state->tmp_ref = in;
+    gather.activate();
+    return 0;
+  }
   // Kick fsync off...
   state->advance();
   return 0;
@@ -13935,6 +14635,10 @@ int Client::_fsync(Inode *in, bool syncdataonly)
     ldout(cct, 15) << "using return-valued form of _fsync" << dendl;
   }
   
+  // An async op that the mds hasn't answered may not be in its journal yet, so
+  // flushing the journal would be too early.
+  wait_async_dirops(in);
+
   if (!syncdataonly && in->dirty_caps) {
     check_caps(in, CHECK_CAPS_NODELAY|CHECK_CAPS_SYNCHRONOUS);
     if (in->flushing_caps)
@@ -13944,12 +14648,11 @@ int Client::_fsync(Inode *in, bool syncdataonly)
   if (!syncdataonly && !in->unsafe_ops.empty()) {
     flush_mdlog_sync(in);
 
-    MetaRequest *req = in->unsafe_ops.back();
-    ldout(cct, 15) << "waiting on unsafe requests, last tid " << req->get_tid() <<  dendl;
-
-    req->get();
-    wait_on_context_list(req->waitfor_safe);
-    put_request(req);
+    ldout(cct, 15) << "waiting on unsafe requests, last tid "
+                   << in->unsafe_ops.back()->get_tid() << dendl;
+    C_GatherBuilder gather(cct);
+    gather_unsafe_requests(in->unsafe_ops, gather);
+    wait_on_gather(gather);
   }
 
   if (nullptr != object_cacher_completion) { // wait on a real reply instead of guessing
@@ -13987,7 +14690,12 @@ int Client::_fsync(Inode *in, bool syncdataonly)
 int Client::_fsync(Fh *f, bool syncdataonly)
 {
   ldout(cct, 8) << "_fsync(" << f << ", " << (syncdataonly ? "dataonly)":"data+metadata)") << dendl;
-  return _fsync(f->inode.get(), syncdataonly);
+  int r = _fsync(f->inode.get(), syncdataonly);
+  int err = f->inode->dirop_err.check_and_advance(&f->dirop_err_seq);
+  if (err == 0 && f->lost) {
+    err = -EIO;  // there is no file, and that won't change
+  }
+  return r < 0 ? r : err;
 }
 
 int Client::fstat(int fd, struct stat *stbuf, const UserPerm& perms, int mask)
@@ -14720,6 +15428,9 @@ int Client::_sync_fs()
     objectcacher->flush_all(cond.get());
   }
 
+  // see _fsync()
+  wait_async_dirops();
+
   // flush caps
   flush_caps_sync();
   ceph_tid_t flush_tid = last_flush_tid;
@@ -14742,7 +15453,8 @@ int Client::_sync_fs()
     client_lock.lock();
   }
 
-  return 0;
+  // metadata ops that were lost since the last call
+  return std::exchange(sync_fs_err, 0);
 }
 
 int Client::sync_fs()
@@ -16812,6 +17524,8 @@ int Client::_create(const walk_dentry_result& wdr, int flags, mode_t mode,
   if (xattrs_bl.length() > 0)
     req->set_data(xattrs_bl);
 
+  touch_dirop(wdr.diri.get());
+  req->try_async = true;
   res = make_request(req, perms, inp, created);
   if (res < 0) {
     goto reply_error;
@@ -17169,6 +17883,8 @@ int Client::_unlink(Inode *dir, const char *name, const UserPerm& perm)
 
   req->set_inode(wdr.diri);
 
+  touch_dirop(wdr.diri.get());
+  req->try_async = true;
   int res = make_request(req, perm);
 
   trim_cache();
@@ -17722,7 +18438,9 @@ int Client::ll_fsyncdir(dir_result_t *dirp)
   tout(cct) << (uintptr_t)dirp << std::endl;
 
   std::scoped_lock lock(client_lock);
-  return _fsync(dirp->inode.get(), false);
+  int r = _fsync(dirp->inode.get(), false);
+  int err = dirp->inode->dirop_err.check_and_advance(&dirp->dirop_err_seq);
+  return r < 0 ? r : err;
 }
 
 int Client::ll_open(Inode *in, int flags, Fh **fhp, const UserPerm& perms)
@@ -18306,11 +19024,10 @@ int Client::ll_fsync(Fh *fh, bool syncdataonly)
 
   std::scoped_lock lock(client_lock);
   int r = _fsync(fh, syncdataonly);
-  if (r) {
-    // If we're returning an error, clear it from the FH
-    fh->take_async_err();
-  }
-  return r;
+  // If we're returning an error, clear it from the FH. Otherwise report what
+  // may have gone wrong in the background.
+  int err = fh->take_async_err();
+  return r < 0 ? r : err;
 }
 
 int Client::ll_sync_inode(Inode *in, bool syncdataonly)
@@ -18324,7 +19041,9 @@ int Client::ll_sync_inode(Inode *in, bool syncdataonly)
   tout(cct) << (uintptr_t)in << std::endl;
 
   std::scoped_lock lock(client_lock);
-  return _fsync(in, syncdataonly);
+  int r = _fsync(in, syncdataonly);
+  int err = in->dirop_err.take_unreported();
+  return r < 0 ? r : err;
 }
 
 int Client::clear_suid_sgid(Inode *in, const UserPerm& perms, bool defer)
@@ -19765,6 +20484,9 @@ std::vector<std::string> Client::get_tracked_keys() const noexcept
   static constexpr auto as_sv = std::to_array<std::string_view>({
     "client_acl_type",
     "client_alternate_name_visible",
+    "client_async_dirop_mask",
+    "client_async_dirops",
+    "client_async_dirops_max",
     "client_cache_mid",
     "client_cache_size",
     "client_caps_release_delay",
@@ -19848,6 +20570,11 @@ void Client::handle_conf_change(const ConfigProxy& conf,
   if (changed.count("client_fscrypt_as")) {
     fscrypt_as = cct->_conf.get_val<bool>(
       "client_fscrypt_as");
+  }
+  if (changed.count("client_async_dirops") ||
+      changed.count("client_async_dirops_max") ||
+      changed.count("client_async_dirop_mask")) {
+    configure_async_dirops();
   }
 }
 

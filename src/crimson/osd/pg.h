@@ -41,6 +41,7 @@
 #include "crimson/os/futurized_collection.h"
 #include "crimson/osd/backfill_state.h"
 #include "crimson/osd/pg_interval_interrupt_condition.h"
+#include "crimson/osd/projected_log.h"
 #include "crimson/osd/ops_executer.h"
 #include "crimson/osd/osd_operations/client_request.h"
 #include "crimson/osd/osd_operations/logmissing_request.h"
@@ -563,7 +564,7 @@ public:
   void check_blocklisted_watchers() final;
   void clear_primary_state() final {
     recovery_finisher = nullptr;
-    projected_log = PGLog::IndexedLog();
+    projected_log.clear();
     snap_trimq_repeat.clear();
   }
 
@@ -1184,13 +1185,16 @@ public:
   void clear_publish_stats() final;
   /// the stats last published by this PG, or nullopt if there are none
   /// (e.g. at the start of a new interval, before peering publishes them)
-  std::optional<pg_stat_t> get_stats() const;
+  std::optional<pg_stat_t> get_stats();
   void apply_stats(
     const hobject_t &soid,
     const object_stat_sum_t &delta_stats) final;
 
 private:
   std::optional<pg_stat_t> pg_stats;
+  bool stats_publish_dirty = false;
+  seastar::lowres_clock::time_point last_stats_publish =
+    seastar::lowres_clock::time_point::min();
   DynamicPerfStats dp_stats;
 
 public:
@@ -1299,7 +1303,7 @@ public:
     const eversion_t version;
     const int err;
   };
-  PGLog::IndexedLog projected_log;
+  ProjectedLog projected_log;
   interruptible_future<std::optional<complete_op_t>>
   already_complete(const osd_reqid_t& reqid);
   bool check_in_progress_op(

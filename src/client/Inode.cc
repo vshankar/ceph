@@ -6,6 +6,7 @@
 #include "Dentry.h"
 #include "Dir.h"
 #include "Fh.h"
+#include "MetaRequest.h"
 #include "MetaSession.h"
 #include "ClientSnapRealm.h"
 #include "Delegation.h"
@@ -371,7 +372,14 @@ int Inode::caps_file_wanted()
 
 int Inode::caps_wanted()
 {
-  int want = caps_file_wanted() | caps_used();
+  int want = caps_file_wanted();
+  if (is_dir()) {
+    // Fr and Fc are for async unlink and create here, an open directory
+    // handle doesn't need them
+    want &= ~CEPH_CAP_ANY_DIR_OPS;
+    want |= client->dirop_caps_wanted(this);
+  }
+  want |= caps_used();
   if (want & CEPH_CAP_FILE_BUFFER)
     want |= CEPH_CAP_FILE_EXCL;
   return want;
@@ -651,6 +659,15 @@ void Inode::set_async_err(int r)
   for (const auto &fh : fhs) {
     fh->async_err = r;
   }
+  if (is_dir()) {
+    // most likely nobody has the directory open now, keep it for later
+    dirop_err.set(r);
+  }
+}
+
+bool Inode::is_being_created() const
+{
+  return async_op && async_op->get_op() == CEPH_MDS_OP_CREATE;
 }
 
 bool Inode::has_recalled_deleg()

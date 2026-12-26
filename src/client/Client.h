@@ -172,6 +172,15 @@ enum {
   l_c_fscrypt_rd_lat,
   l_c_fscrypt_wr_lat,
   l_c_mds_req_rmtree,
+  l_c_async_create,
+  l_c_async_unlink,
+  l_c_async_dirops,
+  l_c_async_dirop_err,
+  l_c_async_dirop_no_caps,
+  l_c_async_dirop_limit,
+  l_c_async_dirop_other,
+  l_c_async_create_no_ino,
+  l_c_async_create_no_layout,
   l_c_last,
 };
 
@@ -335,6 +344,8 @@ struct dir_result_t {
   struct dirent de;
 
   int fd;                // fd attached using fdopendir (-1 if none)
+
+  uint64_t dirop_err_seq; // position in inode->dirop_err
 };
 
 /**
@@ -919,6 +930,7 @@ public:
 		      inodeno_t realm, int flags, const UserPerm& perms);
   void remove_cap(Cap *cap, bool queue_release);
   void remove_all_caps(Inode *in);
+  void lose_cap(Cap *cap, int err);
   void remove_session_caps(MetaSession *session, int err);
   int mark_caps_flushing(Inode *in, ceph_tid_t *ptid);
   void adjust_session_flushing_caps(Inode *in, MetaSession *old_s, MetaSession *new_s);
@@ -945,6 +957,27 @@ public:
   void handle_cap_flushsnap_ack(MetaSession *session, Inode *in, const MConstRef<MClientCaps>& m);
   void handle_cap_grant(MetaSession *session, Inode *in, Cap *cap, const MConstRef<MClientCaps>& m);
   void cap_delay_requeue(Inode *in);
+
+  // async create and unlink
+  void configure_async_dirops();
+  void touch_dirop(Inode *diri);
+  int dirop_caps_wanted(const Inode *diri) const;
+  bool mds_allows_dirop(MetaRequest *req, MetaSession *session);
+  bool can_go_async(MetaRequest *req, MetaSession *session, int need);
+  bool send_async_dirop(MetaRequest *req, MetaSession *session);
+  bool send_async_create(MetaRequest *req, MetaSession *session);
+  bool send_async_unlink(MetaRequest *req, MetaSession *session);
+  void start_async_dirop(MetaRequest *req, MetaSession *session, int caps);
+  void finish_async_dirop(MetaRequest *req, MetaSession *session, int r);
+  bool handle_async_reply(MetaRequest *req, MetaSession *session,
+                          const InodeRef& new_file);
+  void remember_new_file_layout(MetaRequest *req, Inode *diri, Inode *in,
+                                MetaSession *session);
+  inodeno_t take_delegated_ino(MetaSession *session);
+  void lose_new_file(Inode *in, Dentry *dn, int r);
+  MetaRequest *find_async_dirop(const MetaRequest *req);
+  void wait_async_dirops(Inode *in);
+  void wait_async_dirops();
 
   void send_cap(Inode *in, MetaSession *session, Cap *cap, int flags,
 		int used, int want, int retain, int flush,
@@ -1239,8 +1272,12 @@ protected:
                    mds_rank_t use_mds=-1, bufferlist *pdirbl=0,
                    size_t feature_needed=ULONG_MAX);
   void put_request(MetaRequest *request);
+  void register_unsafe_request(MetaRequest *request, MetaSession *session);
   void unregister_request(MetaRequest *request);
+  void set_late_err(MetaRequest *request, int r);
+  void update_request_stats(MetaRequest *request);
 
+  void parse_create_reply(MetaRequest *request, MetaSession *session);
   int verify_reply_trace(int r, MetaSession *session, MetaRequest *request,
 			 const MConstRef<MClientReply>& reply,
 			 InodeRef *ptarget, bool *pcreated,
@@ -1257,7 +1294,7 @@ protected:
 		    bool drop_cap_releases=false);
   MRef<MClientRequest> build_client_request(MetaRequest *request, mds_rank_t mds);
   void kick_requests(MetaSession *session);
-  void kick_requests_closed(MetaSession *session);
+  void kick_requests_closed(MetaSession *session, int err);
   void handle_client_request_forward(const MConstRef<MClientRequestForward>& reply);
   void handle_client_reply(const MConstRef<MClientReply>& reply);
   bool is_dir_operation(MetaRequest *request);
@@ -1329,6 +1366,7 @@ protected:
   void wake_up_session_caps(MetaSession *s, bool reconnect);
 
   void wait_on_context_list(std::vector<Context*>& ls);
+  void wait_on_gather(C_GatherBuilder& gather);
   void signal_context_list(std::vector<Context*>& ls) {
     finish_contexts(cct, ls, 0);
   }
@@ -2073,14 +2111,12 @@ private:
     ceph_tid_t flush_tid;
     InodeRef tmp_ref;
     utime_t start;
-    MetaRequest *req;
 
     // we need to keep track of where we are
     int progress;
     bool flush_wait;
     bool flush_completed;
     int result;
-    bool waitfor_safe;
 
     C_nonblocking_fsync_state(Client *clnt, Inode *in, bool syncdataonly, Context *onfinish)
       : clnt(clnt), in(in), syncdataonly(syncdataonly), onfinish(onfinish) {
@@ -2090,7 +2126,6 @@ private:
       flush_wait = false;
       flush_completed = false;
       result = 0;
-      waitfor_safe = false;
     }
 
     void advance();
@@ -2491,6 +2526,9 @@ private:
   // cap flushing
   ceph_tid_t last_flush_tid = 1;
 
+  // for the next sync_fs() to return, set when a metadata op was lost
+  int sync_fs_err = 0;
+
   xlist<Inode*> delayed_list;
   int num_flushing_caps = 0;
   std::unordered_map<inodeno_t, SnapRealm*> snap_realms;
@@ -2503,6 +2541,10 @@ private:
   std::ofstream traceout;
 
   bool fscrypt_as;
+
+  // Dc and Du, as far as client_async_dirops lets us use them
+  int async_dirop_caps = 0;
+  uint64_t async_dirops_max = 0;
 
   ceph::condition_variable mount_cond, sync_cond;
 
