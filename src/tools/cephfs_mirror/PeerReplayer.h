@@ -713,6 +713,15 @@ private:
   // datasync threads that have not exited yet. Set in init(), dropped
   // under smq_lock when a thread exits.
   std::atomic<int> m_active_datasync_threads{0};
+  // How often ceph_sync_fs() failed on the remote mount. With
+  // client_async_dirops the error of a create or unlink that the MDS failed
+  // after the call returned is handed out once, by the next ceph_sync_fs()
+  // on the mount, and that can be the one of another directory that is
+  // synced at the same time. A snapshot is not taken on the remote if this
+  // changed while its directory was synced.
+  std::atomic<uint64_t> m_remote_sync_fs_errors{0};
+  ceph::mutex m_remote_sync_fs_lock =
+    ceph::make_mutex("PeerReplayer::m_remote_sync_fs_lock");
   ceph::mutex m_mirror_obj_write_l = ceph::make_mutex("PeerReplayer::m_mirror_obj_write_l");
 
   ceph::mutex smq_lock;

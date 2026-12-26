@@ -634,6 +634,15 @@ int PeerReplayer::init() {
            << remote_cct->_conf.get_val<Option::size_t>("client_oc_max_dirty")
            << dendl;
 
+  // With client_async_dirops a file is created or unlinked on the remote
+  // without waiting for its MDS, which takes a round trip to the peer out
+  // of every file. The MDS can still fail such a create or unlink later,
+  // see m_remote_sync_fs_errors. For creates the option has to be on when
+  // the mount is made. Set as a default, a configured value still wins.
+  remote_cct->_conf.set_val_default("client_async_dirops", "true");
+  dout(10) << ": remote mount client_async_dirops="
+           << remote_cct->_conf.get_val<bool>("client_async_dirops") << dendl;
+
   r = mount(m_remote_cluster, remote_filesystem, false, &m_remote_mount);
   if (r < 0) {
     m_remote_cluster.reset();
@@ -3175,6 +3184,8 @@ void PeerReplayer::RemoteSync::finish_crawl(int ret, double crawl_duration_secs)
 int PeerReplayer::do_synchronize(const std::string &dir_root, const Snapshot &current,
                                  boost::optional<Snapshot> prev) {
   dout(20) << ": dir_root=" << dir_root << ", current=" << current << dendl;
+  // before anything is changed on the remote for this snapshot
+  uint64_t sync_fs_errors = m_remote_sync_fs_errors;
   FHandles fh;
   int r = pre_sync_check_and_open_handles(dir_root, current, prev, &fh);
   if (r < 0) {
@@ -3271,7 +3282,26 @@ int PeerReplayer::do_synchronize(const std::string &dir_root, const Snapshot &cu
   if (r == 0 && !datasync_err) {
     // All good, fsync remote fs and take the snapshot
     dout(20) << ": syncing remote filesystem, dir_root=" << dir_root << dendl;
-    r = ceph_sync_fs(m_remote_mount);
+    bool failed_elsewhere = false;
+    {
+      // one at a time: the call and the count must not interleave with
+      // those of another directory, see m_remote_sync_fs_errors
+      std::scoped_lock locker(m_remote_sync_fs_lock);
+      r = ceph_sync_fs(m_remote_mount);
+      if (r < 0) {
+        ++m_remote_sync_fs_errors;
+      } else if (m_remote_sync_fs_errors != sync_fs_errors) {
+        failed_elsewhere = true;
+        r = -EIO;
+      }
+    }
+    if (failed_elsewhere) {
+      derr << ": the sync of the remote filesystem failed for another"
+           << " directory while this one was synced, the create or unlink"
+           << " that was lost may be of this directory. dir_root=" << dir_root
+           << dendl;
+      return r;
+    }
     if (r < 0) {
       derr << ": failed to sync remote filesystem, dir_root=" << dir_root
            << ": " << cpp_strerror(r) << dendl;
